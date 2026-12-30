@@ -14,6 +14,8 @@ export interface QuotaWindow {
   limit?: number;
   /** Resolved window identity from the report, kept in memory for aggregation. */
   windowId?: string;
+  /** Same-timestamp readings disagreed; keep conservative admission but no delta. */
+  conflicting?: boolean;
 }
 export interface QuotaDecision {
   mode: "confirmed" | "stale" | "unknown" | "exhausted";
@@ -67,24 +69,46 @@ export function normalizeQuota(reports: readonly UsageReport[], now: number): Qu
         ? "incremental" : "unspecified";
       const rawWindowId = scope.windowId ?? limit.window?.id ?? durationMs ?? limit.id;
       const windowId = rawWindowId === undefined ? undefined : String(rawWindowId);
+      // Preserve the original type in the key so a numeric duration cannot
+      // collide with an explicit string window id.
       const key = JSON.stringify([scope.provider, scope.orgId, scope.projectId,
-        scope.accountId, scope.modelId, scope.tier, scope.sharedGroup, windowId, limit.amount?.unit, dated]);
+        scope.accountId, scope.modelId, scope.tier, scope.sharedGroup, rawWindowId, limit.amount?.unit, dated]);
       const readings = remaining === undefined ? unknown : groups;
       const previous = readings.get(key);
       const fetchedAt = dated ? report.fetchedAt : now;
-      if (previous && (previous.fetchedAt > fetchedAt || (previous.fetchedAt === fetchedAt &&
-          (remaining === undefined || previous.remaining! <= remaining)))) {
-        if (previous.fetchedAt === fetchedAt && resetKind === "incremental" && previous.resetKind !== "incremental") {
+      const resetsAtValue = validWindow ? resetsAt : undefined;
+      const durationValue = validWindow ? durationMs : undefined;
+      const incoming = {
+        scope, fetchedAt, remaining, exhausted: remaining === 0,
+        resetsAt: resetsAtValue, durationMs: durationValue,
+        ...(typeof limit.amount?.unit === "string" ? { unit: limit.amount.unit } : {}),
+        resetKind: previous && previous.fetchedAt === fetchedAt && previous.resetKind === "incremental" ? "incremental" : resetKind,
+        ...(reading?.used !== undefined ? { used: reading.used } : {}),
+        ...(reading?.limit !== undefined ? { limit: reading.limit } : {}), windowId,
+      };
+      if (previous && previous.fetchedAt > fetchedAt) continue;
+      if (previous && previous.fetchedAt === fetchedAt) {
+        const conflict = previous.remaining !== remaining ||
+          previous.used !== incoming.used || previous.limit !== incoming.limit ||
+          previous.resetsAt !== incoming.resetsAt || previous.durationMs !== incoming.durationMs;
+        if (conflict) {
+          // Keep the more conservative balance, but mark the simultaneous
+          // readings ambiguous so historical deltas cannot use them.
+          const keepPrevious = remaining === undefined || (previous.remaining !== undefined && previous.remaining <= remaining);
+          const kept = keepPrevious ? previous : incoming;
+          readings.set(key, {
+            ...kept, conflicting: true,
+            resetKind: previous.resetKind === "incremental" || resetKind === "incremental" ? "incremental" : kept.resetKind,
+            used: undefined, limit: undefined,
+          });
+          continue;
+        }
+        if (resetKind === "incremental" && previous.resetKind !== "incremental") {
           readings.set(key, { ...previous, resetKind: "incremental" });
         }
         continue;
       }
-      readings.set(key, { scope, fetchedAt, remaining, exhausted: remaining === 0,
-        resetsAt: validWindow ? resetsAt : undefined, durationMs: validWindow ? durationMs : undefined,
-        ...(typeof limit.amount?.unit === "string" ? { unit: limit.amount.unit } : {}),
-        resetKind: previous && previous.fetchedAt === fetchedAt && previous.resetKind === "incremental" ? "incremental" : resetKind,
-        ...(reading?.used !== undefined ? { used: reading.used } : {}),
-        ...(reading?.limit !== undefined ? { limit: reading.limit } : {}), windowId });
+      readings.set(key, incoming);
     }
   }
   // Only a newer valid measurement of this same window can clear uncertainty.

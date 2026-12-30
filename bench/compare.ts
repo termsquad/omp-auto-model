@@ -67,6 +67,10 @@ const quotaWindow = z.strictObject({
   scope, fetchedAt: z.number().finite().nonnegative(), remaining: z.number().finite().min(0).max(1).optional(),
   resetsAt: z.number().finite().nonnegative().optional(), durationMs: z.number().finite().positive().optional(),
   exhausted: z.boolean(),
+  unit: z.enum(["percent", "tokens", "requests", "credits", "usd", "kwh", "minutes", "bytes", "unknown"]).optional(),
+  resetKind: z.enum(["incremental", "unspecified"]).optional(),
+  used: z.number().finite().nonnegative().optional(), limit: z.number().finite().positive().optional(),
+  windowId: z.string().min(1).max(64).optional(), conflicting: z.boolean().optional(),
 });
 const step = z.strictObject({
   at: z.number().finite().nonnegative(), context, available: z.array(z.number().int().min(0)).min(1).max(8),

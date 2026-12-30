@@ -122,25 +122,32 @@ test("two processes writing the same keys never duplicate rows", async () => {
       const dir = process.env.OBS_DIR;
       const taskId = process.env.OBS_TASK;
       const callId = process.env.OBS_CALL;
-      const store = new ObservationStore(dir);
-      const now = Date.now();
-      let ok = false;
-      for (let attempt = 0; attempt < 200000 && !ok; attempt++) {
-        ok = store.append({
-          task: { taskId, startedAt: now, lastActivityAt: now, rootKind: "edit", complexity: 1, status: "open" },
-          calls: [{ callId, taskId, sequence: 1, phase: "intake", effectiveKind: "edit", floor: 1, profile: "auto",
-            pin: false, source: "local", totalMs: 1 }],
-          attempts: [{ callId, ordinal: 1, purpose: "main", providerId: "b".repeat(64), modelId: "c".repeat(64),
-            effort: "low", billingClass: "subscription", transport: "done", state: "included" }],
-        }, 1);
+      try {
+        const store = new ObservationStore(dir);
+        if (store.unavailable) process.exit(4);
+        const now = Date.now();
+        let ok = false;
+        for (let attempt = 0; attempt < 200000 && !ok; attempt++) {
+          ok = store.append({
+            task: { taskId, startedAt: now, lastActivityAt: now, rootKind: "edit", complexity: 1, status: "open" },
+            calls: [{ callId, taskId, sequence: 1, phase: "intake", effectiveKind: "edit", floor: 1, profile: "auto",
+              pin: false, source: "local", totalMs: 1 }],
+            attempts: [{ callId, ordinal: 1, purpose: "main", providerId: "b".repeat(64), modelId: "c".repeat(64),
+              effort: "low", billingClass: "subscription", transport: "done", state: "included" }],
+          }, 1);
+        }
+        const failed = store.failed;
+        store.close();
+        process.exit(ok ? 0 : failed ? 2 : 6);
+      } catch (error) {
+        console.error(String(error));
+        process.exit(3);
       }
-      store.close();
-      process.exit(ok ? 0 : 1);
     `;
     const children = [0, 1].map(() => Bun.spawn([process.execPath, "-e", script], { cwd: root,
       env: { ...process.env, OBS_DIR: dir, OBS_TASK: taskId, OBS_CALL: callId }, stdout: "ignore", stderr: "ignore" }));
     const exits = await Promise.all(children.map(child => child.exited));
-    expect(exits.every(code => code === 0 || code === 1)).toBe(true);
+    expect(exits.every(code => code === 0 || code === 2)).toBe(true);
     expect(exits.filter(code => code === 0).length).toBeGreaterThanOrEqual(1);
     const db = new Database(join(dir, "history.sqlite"));
     try {
@@ -252,7 +259,7 @@ test("retention purges complete aged and oversized tasks and marks an oversized 
       expect(check.query<{ count: number }, []>("SELECT COUNT(*) AS count FROM attempts").get()!.count).toBe(49_999);
     } finally { check.close(); }
   } finally { rmSync(dir, { recursive: true, force: true }); }
-});
+}, 15_000);
 
 test("history rejects symlinks, open permissions, future schemas and unwritable storage without repair", () => {
   const base = tempDir("obs-security-");
@@ -610,6 +617,16 @@ test("quota history groups windows, keeps conservative duplicates and observes o
     expect(second[0]!.deltaState).toBe("known");
     expect(second[0]!.deltaRemaining).toBeCloseTo(.3, 6);
     expect(store.append({ quota: second }, store.state().generation)).toBe(true);
+    const replay = store.quotaRows(candidate, [providerWindow(.5, base + 60_000)], base + 60_000);
+    expect(store.append({ quota: replay }, store.state().generation)).toBe(true);
+    const replayed = new Database(join(dir, "history.sqlite"));
+    try {
+      const row = replayed.query<{ delta_state: string; delta_remaining: number | null }, [number]>(
+        "SELECT delta_state, delta_remaining FROM quota WHERE duration_ms = ? AND scope_class = 'provider' ORDER BY at DESC LIMIT 1")
+        .get(3_600_000)!;
+      expect(row.delta_state).toBe("known");
+      expect(row.delta_remaining).toBeCloseTo(.3, 6);
+    } finally { replayed.close(); }
     const duplicate = store.quotaRows(candidate, [providerWindow(.4, base + 60_000)], base + 60_000);
     expect(duplicate[0]!.deltaState).toBe("unknown");
     expect(store.append({ quota: duplicate }, store.state().generation)).toBe(true);

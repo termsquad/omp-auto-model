@@ -50,6 +50,16 @@ function prefixDigest(context: Context, length: number) {
   return hash.digest("hex");
 }
 const quotaBlock = "Auto could not verify enough quota for the selected account. Open /auto usage or choose a physical model.";
+function classifyFailure(status: number | undefined, message: string): AttemptCause {
+  if (status === 401) return "auth";
+  if (isBillingCapUsageLimit(status, message)) return "billing";
+  if (status === 402 || (status === 429 && parseRateLimitReason(message) === "QUOTA_EXHAUSTED") ||
+      ((status === 403 || status === 429) && /\b(?:this|your) account\b/i.test(message) && isAccountScopedCapText(message))) return "quota";
+  if (status === 429) return "rate";
+  if (status !== undefined && [500, 502, 503, 504].includes(status)) return "server";
+  if (status === 413 || /context (?:length|window)|too many tokens|maximum context/i.test(message)) return "context";
+  return "other";
+}
 type CredentialRetry = { kind: "refresh" | "sibling"; credentialId: number; resolve: () => Promise<ApiKeyResolution> };
 type AttemptError = {
   kind: "error"; message: AssistantMessage; committed: boolean; credentialRetry?: CredentialRetry;
@@ -125,6 +135,7 @@ export class InferenceRouter {
   #historyNotice: ((message: string) => void) | undefined;
   #historyWarningShown = false;
   #observationTask: ActiveObservationTask | undefined;
+  #runObservationTaskId: string | undefined;
   #outcomes: OutcomeTracker;
 
   constructor(agentDir: string, assertDispatchModel?: (model: Model) => void) {
@@ -136,6 +147,7 @@ export class InferenceRouter {
       deleteSignals: entries => this.#deleteOutcomeSignals(entries),
       deleteTaskSignals: (taskId, kinds) => this.#deleteOutcomeTaskSignals(taskId, kinds),
       setTaskRating: rating => this.#setOutcomeTaskRating(rating),
+      commitFeedback: input => this.#commitOutcomeFeedback(input),
     });
   }
   attach(session: AgentSession): void {
@@ -158,6 +170,7 @@ export class InferenceRouter {
       this.#observations?.close();
       this.#observations = undefined;
       this.#observationTask = undefined;
+      this.#runObservationTaskId = undefined;
       this.#outcomes.reset();
       this.#session = undefined;
     });
@@ -172,6 +185,7 @@ export class InferenceRouter {
     this.#decision = this.#physical = this.#heat = undefined;
     this.#history.clear();
     this.#observationTask = undefined;
+    this.#runObservationTaskId = undefined;
     this.#outcomes.reset();
     this.#advisor = new NativeAdvisor();
     this.#status?.(undefined);
@@ -262,6 +276,43 @@ export class InferenceRouter {
       if (!ok && store.failed) this.#warnHistory();
       return ok;
     } catch { this.#warnHistory(); return false; }
+  }
+  #commitOutcomeFeedback(input: {
+    deleteSignals?: readonly { callId: string; kind: ObservationSignal["kind"] }[];
+    signals?: readonly ObservationSignal[];
+    rating?: "solved" | "failed" | "unknown";
+  }): boolean {
+    const active = this.#observationTask;
+    const store = this.#observations;
+    if (!active || !store || store.unavailable) return false;
+    const now = Date.now();
+    const previousRating = active.rating;
+    const previousActivity = active.lastActivityAt;
+    if (input.rating !== undefined) active.rating = input.rating;
+    active.lastActivityAt = Math.max(active.lastActivityAt, now);
+    try {
+      const ok = store.append({
+        ...(input.rating !== undefined || input.signals?.length ? { task: this.#taskRow(active, now) } : {}),
+        ...(input.signals?.length ? { signals: [...input.signals] } : {}),
+        ...(input.deleteSignals?.length ? { deleteSignals: [...input.deleteSignals] } : {}),
+      }, active.generation);
+      if (!ok) {
+        active.rating = previousRating;
+        active.lastActivityAt = previousActivity;
+        if (store.failed) {
+          active.observationComplete = false;
+          this.#warnHistory();
+        } else if (this.#observationTask === active) {
+          this.#observationTask = undefined;
+        }
+      }
+      return ok;
+    } catch {
+      active.rating = previousRating;
+      active.lastActivityAt = previousActivity;
+      this.#warnHistory();
+      return false;
+    }
   }
   #setOutcomeTaskRating(rating: "solved" | "failed" | "unknown"): boolean {
     const active = this.#observationTask;
@@ -366,6 +417,7 @@ export class InferenceRouter {
       this.#observationTask = active;
     }
     active.sequence++;
+    this.#runObservationTaskId = active.taskId;
     observation.activeTask = active;
     observation.intent = intent;
     observation.taskId = active.taskId;
@@ -469,7 +521,8 @@ export class InferenceRouter {
   }
   #closeObservationTask(session: AgentSession, interrupted = false): void {
     const active = this.#observationTask;
-    if (!active || active.sessionId !== session.sessionId) return;
+    if (!active || active.sessionId !== session.sessionId || this.#runObservationTaskId !== active.taskId) return;
+    this.#runObservationTaskId = undefined;
     const store = this.#observations;
     if (!store || store.unavailable) return;
     active.status = interrupted || active.status === "interrupted" ? "interrupted" : "ended";
@@ -529,14 +582,14 @@ export class InferenceRouter {
       const snapshots: { candidate: Candidate; windows: readonly QuotaWindow[] }[] = [];
       const refreshed = await this.#quota.update(session, candidates, { refresh: true, stillAllowed,
         onSnapshot: historyStore && generation !== undefined ? (candidate, windows) => { snapshots.push({ candidate, windows }); } : undefined });
-      this.#appendQuotaSnapshots(session, snapshots, historyStore, generation);
+      this.#appendQuotaSnapshots(snapshots, historyStore, generation);
       const heading = refreshed.updated ? "Quota refreshed." : refreshed.supported ? "No new quota reports. Showing cached quota." :
         "No approved endpoint reports quota in this session.";
       return `${heading}\n${this.describeUsage(this.store.read().policy)}`;
     } finally { this.#refreshing = false; }
   }
-  #appendQuotaSnapshots(session: AgentSession, snapshots: readonly { candidate: Candidate; windows: readonly QuotaWindow[] }[],
-    store = this.#historyStore(session), generation = store?.state().generation): void {
+  #appendQuotaSnapshots(snapshots: readonly { candidate: Candidate; windows: readonly QuotaWindow[] }[],
+    store: ObservationStore | undefined, generation: number | undefined): void {
     if (!snapshots.length || !store || generation === undefined) return;
     try {
       const state = store.state();
@@ -604,6 +657,7 @@ export class InferenceRouter {
 
   async #run(session: AgentSession, alias: Model, context: Context, options: SimpleStreamOptions,
     output: AssistantMessageEventStream, stop: (why: string, partial?: AssistantMessage) => void): Promise<void> {
+    this.#runObservationTaskId = undefined;
     let snapshot = this.store.read();
     let policy = snapshot.policy;
     const scope = async () => {
@@ -638,6 +692,10 @@ export class InferenceRouter {
       this.#owns(session, options) && session.settings.revision === settingsRevision && this.store.read().revision === snapshot.revision,
       onSnapshot: observation ? (candidate, windows) => { observation.quotaSnapshots.push({ candidate, windows }); } : undefined });
     if (observation) observation.quotaMs = performance.now() - quotaStarted;
+    if (!this.#owns(session, options)) {
+      if (observation) observation.blockedReason = "cancel";
+      return stop("Auto request was cancelled or the model changed.");
+    }
     const { intent, branch } = this.#branch(session);
     const local = deriveCall(context, intent.task, session.messages);
     const restoredIntent = intent.restored === true;
@@ -854,9 +912,8 @@ export class InferenceRouter {
       }
       last = tried.message;
       rejected.set(next.key, last.errorStatus ? `HTTP ${last.errorStatus}` : "provider error");
-      lastFailureReason = last.errorStatus === 401 ? "auth" : last.errorStatus === 402 ? "quota"
-        : last.errorStatus === 429 ? "rate" : last.errorStatus !== undefined && [500, 502, 503, 504].includes(last.errorStatus) ? "server"
-          : last.errorStatus !== undefined ? "other" : "provider";
+      lastFailureReason = last.errorStatus === undefined ? "provider"
+        : classifyFailure(last.errorStatus, last.errorMessage ?? "");
       if (tried.committed || options.signal?.aborted) {
         if (observation) observation.blockedReason = options.signal?.aborted ? "cancel" : "partial";
         return stop("Auto stopped after a partial response. Review the last tool result before continuing.", last);
@@ -1189,15 +1246,7 @@ export class InferenceRouter {
           const status = terminal?.errorStatus;
           const message = terminal?.errorMessage ?? "";
           const cause: AttemptCause | undefined = succeeded ? undefined
-            : options.signal?.aborted ? "cancel"
-              : status === 401 ? "auth"
-                : isBillingCapUsageLimit(status, message) ? "billing"
-                  : status === 402 || (status === 429 && parseRateLimitReason(message) === "QUOTA_EXHAUSTED") ||
-                    ((status === 403 || status === 429) && /\b(?:this|your) account\b/i.test(message) && isAccountScopedCapText(message)) ? "quota"
-                    : status === 429 ? "rate"
-                      : status !== undefined && [500, 502, 503, 504].includes(status) ? "server"
-                        : status === 413 || /context (?:length|window)|too many tokens|maximum context/i.test(message) ? "context"
-                          : "other";
+            : options.signal?.aborted ? "cancel" : classifyFailure(status, message);
           const stopReason: AttemptStop | undefined = succeeded && terminal
             ? terminal.stopReason === "stop" || terminal.stopReason === "length" || terminal.stopReason === "toolUse"
               ? terminal.stopReason : "other"

@@ -40,6 +40,7 @@ export function inspectFixture(launcher?: string) {
     command: [executable, "--cwd", dir, "--no-extensions", "--no-prewalk", "--no-skills", "--thinking=low",
       "--tools=contract_effect", "-e", join(import.meta.dir, "omp-contract.ts"), "--model", `${ALIAS}/auto`],
     env: { HOME: dir, PI_CODING_AGENT_DIR: agentDir, PATH: process.env.PATH ?? "/usr/bin:/bin", TERM: "xterm-256color",
+      ...(process.env.LD_PRELOAD ? { LD_PRELOAD: process.env.LD_PRELOAD } : {}),
       OMP_SKIP_SETUP: "1", OMP_CONTRACT_DIR: dir, OMP_CONTRACT_CASE: "quota", OMP_CONTRACT_PRODUCT: "1" },
     cleanup: () => removeFixtureDirectory(dir),
   };
@@ -68,6 +69,7 @@ export function cli(scenario: string, args: string[] = [], launcher?: string) {
         ...args, "-p", launcher ? "Fix a typo" : "Run the routing fixture"],
       cwd: dir,
       env: { HOME: dir, PI_CODING_AGENT_DIR: agentDir, PATH: process.env.PATH, TERM: "dumb",
+        ...(process.env.LD_PRELOAD ? { LD_PRELOAD: process.env.LD_PRELOAD } : {}),
         OMP_SKIP_SETUP: "1", OMP_CONTRACT_DIR: dir, OMP_CONTRACT_CASE: scenario, OMP_CONTRACT_PRODUCT: launcher ? "1" : "0" },
       timeout: launcher ? 20_000 : 12_000,
     });

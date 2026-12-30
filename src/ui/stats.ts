@@ -140,11 +140,13 @@ export function computeStats(directory: string, period: Period, modelName: (id: 
       const tps = successful.flatMap(row => row.first_delta_ms !== null && row.total_ms !== null && row.total_ms > row.first_delta_ms &&
         row.output_tokens !== null && row.output_tokens > 1 ? [(row.output_tokens - 1) * 1000 / (row.total_ms - row.first_delta_ms)] : []);
       const medianTps = median(tps);
+      const tokenRows = rows.filter(row => row.input_tokens !== null || row.output_tokens !== null ||
+        row.cache_read_tokens !== null || row.cache_write_tokens !== null);
       const tokens = {
-        input: sumKnown(successful.map(row => row.input_tokens)), output: sumKnown(successful.map(row => row.output_tokens)),
-        cacheRead: sumKnown(successful.map(row => row.cache_read_tokens)), cacheWrite: sumKnown(successful.map(row => row.cache_write_tokens)),
+        input: sumKnown(tokenRows.map(row => row.input_tokens)), output: sumKnown(tokenRows.map(row => row.output_tokens)),
+        cacheRead: sumKnown(tokenRows.map(row => row.cache_read_tokens)), cacheWrite: sumKnown(tokenRows.map(row => row.cache_write_tokens)),
       };
-      const cacheRows = successful.filter(row => row.input_tokens !== null && row.output_tokens !== null &&
+      const cacheRows = rows.filter(row => row.input_tokens !== null && row.output_tokens !== null &&
         row.cache_read_tokens !== null && row.cache_write_tokens !== null);
       const cacheDenominator = cacheRows.reduce((total, row) => total + row.input_tokens! + row.cache_read_tokens! + row.cache_write_tokens!, 0);
       const cacheRatio = cacheDenominator > 0
@@ -274,7 +276,7 @@ export function computeStats(directory: string, period: Period, modelName: (id: 
       if (list) list.push(attempt); else mainAttemptsByCall.set(attempt.call_id, [attempt]);
     }
     const sentCalls = calls.filter(call => mainAttemptsByCall.has(call.call_id));
-    const blockedCalls = calls.filter(call => call.effective_key === null);
+    const blockedCalls = calls.filter(call => !mainAttemptsByCall.has(call.call_id));
     const fallbackCalls = sentCalls.filter(call => {
       const ordered = [...mainAttemptsByCall.get(call.call_id)!].sort((a, b) => a.ordinal - b.ordinal);
       return ordered.some((attempt, index) => index > 0 && ordered[index - 1]!.transport !== "done" &&
@@ -282,6 +284,7 @@ export function computeStats(directory: string, period: Period, modelName: (id: 
     });
     const callsByTask = new Map<string, CallRow[]>();
     for (const call of calls) {
+      if (call.effective_key === null) continue;
       const list = callsByTask.get(call.task_id);
       if (list) list.push(call); else callsByTask.set(call.task_id, [call]);
     }

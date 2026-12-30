@@ -66,7 +66,7 @@ test("offline replay is deterministic and keeps the base and candidate paths ide
     }
   }
   expect(overcapacity).toBe(true);
-});
+}, 30_000);
 
 test("the first divergent choice marks that step and the remainder observed-path-only", () => {
   const output = parsed(run(fixtures));

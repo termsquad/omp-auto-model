@@ -139,6 +139,7 @@ export interface ObservationBatch {
   calls?: ObservationCall[];
   attempts?: ObservationAttempt[];
   signals?: ObservationSignal[];
+  deleteSignals?: { callId: string; kind: ObservationSignalKind }[];
   quota?: ObservationQuota[];
 }
 
@@ -218,6 +219,9 @@ function validBatch(batch: ObservationBatch): boolean {
         (signal.preference !== undefined && signal.preference !== "speed" && signal.preference !== "quality") ||
         (signal.rating !== undefined && !ratings.has(signal.rating))) return false;
   }
+  for (const entry of batch.deleteSignals ?? []) {
+    if (!safeId(entry.callId) || !signalKinds.has(entry.kind)) return false;
+  }
   for (const row of batch.quota ?? []) {
     if (typeof row.providerId !== "string" || row.providerId.length !== 64 ||
         typeof row.unit !== "string" || row.unit.length < 1 || row.unit.length > 64 ||
@@ -294,11 +298,11 @@ export class ObservationStore {
     const db = new Database(this.path);
     this.#db = db;
     db.run("PRAGMA foreign_keys = ON");
-    db.query("PRAGMA journal_mode = DELETE").get();
-    db.run("PRAGMA secure_delete = ON");
     db.run("PRAGMA busy_timeout = 0");
     const version = db.query<{ user_version: number }, []>("PRAGMA user_version").get()?.user_version ?? 0;
     if (version > SCHEMA_VERSION) throw new Error("Future history schema.");
+    db.query("PRAGMA journal_mode = DELETE").get();
+    db.run("PRAGMA secure_delete = ON");
     if (version === 0) {
       db.transaction(() => {
         db.run(`CREATE TABLE control (
@@ -444,7 +448,7 @@ export class ObservationStore {
   #control(): ControlRow | undefined {
     if (!this.#db) return;
     try { return this.#db.query<ControlRow, []>("SELECT mode, generation, salt, notice_version FROM control WHERE singleton = 1").get() ?? undefined; }
-    catch { this.#unavailable = true; return; }
+    catch (error) { if (!busyError(error)) this.#unavailable = true; return; }
   }
 
   state(): { mode: ObservationMode; generation: number } {
@@ -496,13 +500,16 @@ export class ObservationStore {
         merged.set(dedupe, { ...window, ...(windowId !== null ? { windowId: String(windowId) } : {}) });
         continue;
       }
+      const conflict = existing.conflicting === true || window.conflicting === true ||
+        existing.remaining !== window.remaining || existing.used !== window.used || existing.limit !== window.limit ||
+        existing.resetsAt !== window.resetsAt;
       const exhausted = existing.exhausted || window.exhausted || existing.remaining === 0 || window.remaining === 0;
       const remaining = exhausted ? 0
         : fractionValue(existing.remaining) && fractionValue(window.remaining) ? Math.min(existing.remaining, window.remaining)
           : undefined;
       merged.set(dedupe, {
         ...existing,
-        remaining, exhausted,
+        remaining, exhausted, ...(conflict ? { conflicting: true } : {}),
         resetsAt: existing.resetsAt === window.resetsAt ? existing.resetsAt : undefined,
         resetKind: existing.resetKind === "incremental" || window.resetKind === "incremental" ? "incremental"
           : existing.resetKind ?? window.resetKind,
@@ -540,7 +547,10 @@ export class ObservationStore {
         else current++;
       }
       const single = group.windows.length === 1 ? group.windows[0] : undefined;
-      const coherent = single && group.scopeClass === "provider" && typeof single.unit === "string" && single.unit.length > 0 &&
+      const observed = group.windows.map(window => window.fetchedAt).filter(finite);
+      const at = observed.length ? Math.max(...observed) : now;
+      const coherent = single && !single.conflicting && group.scopeClass === "provider" &&
+        typeof single.unit === "string" && single.unit.length > 0 &&
         single.used !== undefined && single.limit !== undefined && finite(single.used) && finite(single.limit) &&
         single.limit > 0 && single.used >= 0 && single.used <= single.limit;
       const resetAt = single && finite(single.resetsAt) ? single.resetsAt : null;
@@ -551,7 +561,8 @@ export class ObservationStore {
       let deltaState: ObservationQuota["deltaState"] = "unknown";
       let deltaRemaining: number | null = null;
       const remaining = single?.remaining;
-      const unambiguous = single && group.scopeClass === "provider" && single.resetKind !== "incremental" &&
+      const unambiguous = single && !single.conflicting && group.scopeClass === "provider" &&
+        single.resetKind !== "incremental" && finite(single.resetsAt) &&
         typeof single.unit === "string" && single.unit.length > 0 && fractionValue(remaining) &&
         !single.exhausted && remaining > 0 && fresh(single);
       if (unambiguous && single && remaining !== undefined) {
@@ -559,20 +570,20 @@ export class ObservationStore {
           single.scope.provider, single.scope.orgId ?? null, single.scope.projectId ?? null,
           single.scope.accountId ?? null, single.scope.modelId ?? null, single.scope.tier ?? null,
           single.windowId ?? single.scope.windowId ?? null, single.scope.sharedGroup ?? null, single.resetsAt ?? null]);
-        if (previous && previous.cycleKey === cycleKey && now > previous.at && remaining < previous.remaining) {
+        if (previous && previous.cycleKey === cycleKey && at > previous.at && remaining < previous.remaining) {
           deltaState = "known";
           deltaRemaining = previous.remaining - remaining;
         }
-        if (!previous || now > previous.at) {
-          this.#quotaPending.set(seriesKey, { cycleKey, remaining, at: now });
+        if (previous && at <= previous.at) {
+          this.#quotaPending.set(seriesKey, at === previous.at && remaining === previous.remaining ? previous : null);
         } else {
-          this.#quotaPending.set(seriesKey, null);
+          this.#quotaPending.set(seriesKey, { cycleKey, remaining, at });
         }
       } else {
         this.#quotaPending.set(seriesKey, null);
       }
       rows.push({
-        providerId, unit: group.unit, durationMs: group.durationMs, scopeClass: group.scopeClass, at: now,
+        providerId, unit: group.unit, durationMs: group.durationMs, scopeClass: group.scopeClass, at,
         remainingMin, windowsCurrent: current, windowsExhausted: exhausted, windowsUnknown: unknown,
         used: coherent ? single.used! : null, limit: coherent ? single.limit! : null,
         resetAt, resetKind, deltaState, deltaRemaining,
@@ -632,7 +643,8 @@ export class ObservationStore {
     }
     if (!validBatch(batch)) return false;
     try {
-      return this.#db.transaction(() => {
+      const baselines = new Map<string, { cycleKey: string; remaining: number; at: number } | null>();
+      const committed = this.#db.transaction(() => {
         const control = this.#control();
         if (!control || control.mode === "off" || control.generation !== generation) {
           this.#quotaPending.clear();
@@ -662,7 +674,11 @@ export class ObservationStore {
             task.taskId, task.startedAt, task.lastActivityAt, task.rootKind, task.complexity,
             task.preference ?? null, task.status, task.rating ?? "unknown", task.observationComplete === false ? 0 : 1);
         }
-        const taskId = batch.task?.taskId ?? batch.calls?.[0]?.taskId;
+        let taskId = batch.task?.taskId ?? batch.calls?.[0]?.taskId;
+        if (!taskId && batch.attempts?.length) {
+          taskId = db.query<{ task_id: string }, [string]>("SELECT task_id FROM calls WHERE call_id = ?")
+            .get(batch.attempts[0]!.callId)?.task_id;
+        }
         const taskState = taskId
           ? db.query<{ observation_complete: number }, [string]>("SELECT observation_complete FROM tasks WHERE task_id = ?").get(taskId)
           : undefined;
@@ -671,10 +687,18 @@ export class ObservationStore {
           ? db.query<{ count: number }, [string]>(
             "SELECT COUNT(*) AS count FROM attempts WHERE call_id IN (SELECT call_id FROM calls WHERE task_id = ?)").get(taskId)!.count
           : 0;
-        if (taskId && batch.task && attemptsForTask + (batch.attempts?.length ?? 0) > OBSERVATION_MAX_ATTEMPTS) {
+        let newAttempts = 0;
+        for (const attempt of batch.attempts ?? []) {
+          const exists = db.query<{ found: number }, [string, number]>(
+            "SELECT 1 AS found FROM attempts WHERE call_id = ? AND ordinal = ?").get(attempt.callId, attempt.ordinal);
+          if (!exists) newAttempts++;
+        }
+        if (taskId && attemptsForTask + newAttempts > OBSERVATION_MAX_ATTEMPTS) {
           db.query("UPDATE tasks SET observation_complete = 0 WHERE task_id = ?").run(taskId);
           incompleteTask = true;
         }
+        const explicitSignals = !batch.calls?.length && !batch.attempts?.length &&
+          ((batch.signals?.length ?? 0) > 0 || (batch.deleteSignals?.length ?? 0) > 0);
         if (!incompleteTask) {
         for (const call of batch.calls ?? []) {
           db.query(`INSERT OR IGNORE INTO calls(call_id, task_id, sequence, phase, effective_kind, floor, profile, pin, source,
@@ -699,6 +723,11 @@ export class ObservationStore {
             attempt.cacheReadTokens ?? null, attempt.cacheWriteTokens ?? null, attempt.expectedMicroUsd ?? null,
             attempt.settledMicroUsd ?? null, attempt.state, attempt.committed ? 1 : 0, attempt.discarded ? 1 : 0);
         }
+        }
+        if (!incompleteTask || explicitSignals) {
+        for (const entry of batch.deleteSignals ?? []) {
+          db.query("DELETE FROM signals WHERE call_id = ? AND kind = ?").run(entry.callId, entry.kind);
+        }
         for (const signal of batch.signals ?? []) {
           db.query(`INSERT INTO signals(call_id, kind, result, ordinal_start, ordinal_end, day, author, preference, rating, at)
             VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
@@ -718,40 +747,61 @@ export class ObservationStore {
         for (const row of batch.quota ?? []) {
           const existing = db.query<{ rowid: number; remaining_min: number | null; windows_current: number;
             windows_exhausted: number; windows_unknown: number; used: number | null; limit_value: number | null;
-            reset_at: number | null; reset_kind: string | null }, [string, string, number | null, string, number]>(`SELECT
-            rowid, remaining_min, windows_current, windows_exhausted, windows_unknown, used, limit_value, reset_at, reset_kind
-            FROM quota WHERE provider_id = ? AND unit = ? AND duration_ms IS ? AND scope_class = ? AND at = ?`).get(
+            reset_at: number | null; reset_kind: string | null; delta_state: string; delta_remaining: number | null },
+            [string, string, number | null, string, number]>(`SELECT
+            rowid, remaining_min, windows_current, windows_exhausted, windows_unknown, used, limit_value, reset_at, reset_kind,
+            delta_state, delta_remaining FROM quota
+            WHERE provider_id = ? AND unit = ? AND duration_ms IS ? AND scope_class = ? AND at = ?`).get(
             row.providerId, row.unit, row.durationMs, row.scopeClass, row.at);
+          let deltaState = row.deltaState;
+          let deltaRemaining = row.deltaRemaining;
+          if (deltaState === "known") {
+            const predecessor = db.query<{ remaining_min: number | null; reset_at: number | null; reset_kind: string | null },
+              [string, string, number | null, string, number]>(`SELECT remaining_min, reset_at, reset_kind FROM quota
+                WHERE provider_id = ? AND unit = ? AND duration_ms IS ? AND scope_class = ? AND at < ?
+                ORDER BY at DESC LIMIT 1`).get(row.providerId, row.unit, row.durationMs, row.scopeClass, row.at);
+            if (!predecessor || predecessor.remaining_min === null || row.remainingMin === null ||
+                predecessor.remaining_min <= row.remainingMin || predecessor.reset_at !== row.resetAt ||
+                predecessor.reset_kind === "incremental") {
+              deltaState = "unknown";
+              deltaRemaining = null;
+            }
+          }
           if (existing) {
             const remaining = existing.remaining_min === null || row.remainingMin === null ? null
               : Math.min(existing.remaining_min, row.remainingMin);
             const sameCounters = existing.used === row.used && existing.limit_value === row.limit;
             const sameReset = existing.reset_at === row.resetAt && existing.reset_kind === row.resetKind;
+            const sameReading = existing.remaining_min === row.remainingMin &&
+              existing.windows_current === row.windowsCurrent && existing.windows_exhausted === row.windowsExhausted &&
+              existing.windows_unknown === row.windowsUnknown && sameCounters && sameReset;
+            const preserveDelta = sameReading && row.deltaState === "unknown";
             const resetKind = existing.reset_kind === "incremental" || row.resetKind === "incremental" ? "incremental"
               : sameReset ? existing.reset_kind : null;
             db.query(`UPDATE quota SET remaining_min = ?, windows_current = ?, windows_exhausted = ?,
               windows_unknown = ?, used = ?, limit_value = ?, reset_at = ?, reset_kind = ?,
-              delta_state = 'unknown', delta_remaining = NULL WHERE rowid = ?`).run(
+              delta_state = ?, delta_remaining = ? WHERE rowid = ?`).run(
               remaining, Math.min(existing.windows_current, row.windowsCurrent),
               Math.max(existing.windows_exhausted, row.windowsExhausted),
               Math.max(existing.windows_unknown, row.windowsUnknown),
               sameCounters ? existing.used : null, sameCounters ? existing.limit_value : null,
-              sameReset ? existing.reset_at : null, resetKind, existing.rowid);
+              sameReset ? existing.reset_at : null, resetKind,
+              preserveDelta ? existing.delta_state : deltaState,
+              preserveDelta ? existing.delta_remaining : deltaRemaining, existing.rowid);
           } else {
             db.query(`INSERT INTO quota(provider_id, unit, duration_ms, scope_class, at, remaining_min,
               windows_current, windows_exhausted, windows_unknown, used, limit_value, reset_at, reset_kind,
               delta_state, delta_remaining) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)`).run(
               row.providerId, row.unit, row.durationMs, row.scopeClass, row.at, row.remainingMin,
               row.windowsCurrent, row.windowsExhausted, row.windowsUnknown, row.used, row.limit,
-              row.resetAt, row.resetKind, row.deltaState, row.deltaRemaining);
+              row.resetAt, row.resetKind, deltaState, deltaRemaining);
           }
         }
         if (batch.quota?.length) {
           const series = new Set(batch.quota.map(row => JSON.stringify([row.providerId, row.unit, row.durationMs, row.scopeClass])));
           for (const key of series) {
             if (!this.#quotaPending.has(key)) continue;
-            const next = this.#quotaPending.get(key);
-            if (next) this.#quotaPrevious.set(key, next); else this.#quotaPrevious.delete(key);
+            baselines.set(key, this.#quotaPending.get(key) ?? null);
             this.#quotaPending.delete(key);
           }
           db.run(`DELETE FROM quota WHERE rowid NOT IN (SELECT rowid FROM quota ORDER BY rowid DESC LIMIT ${OBSERVATION_MAX_QUOTA})`);
@@ -763,6 +813,12 @@ export class ObservationStore {
         }
         return true;
       }).immediate();
+      if (committed) {
+        for (const [key, next] of baselines) {
+          if (next) this.#quotaPrevious.set(key, next); else this.#quotaPrevious.delete(key);
+        }
+      }
+      return committed;
     } catch (error) {
       this.#failure = true;
       this.#quotaPending.clear();

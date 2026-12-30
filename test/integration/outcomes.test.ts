@@ -67,6 +67,17 @@ class FakeHost implements OutcomeHost {
     this.rating = rating;
     return true;
   }
+  commitFeedback(input: {
+    deleteSignals?: readonly { callId: string; kind: ObservationSignalKind }[];
+    signals?: readonly ObservationSignal[];
+    rating?: ObservationRating;
+  }) {
+    if (this.fail) return false;
+    if (input.deleteSignals?.length && !this.deleteSignals(input.deleteSignals)) return false;
+    if (input.signals?.length && !this.emit(input.signals)) return false;
+    if (input.rating !== undefined && !this.setTaskRating(input.rating)) return false;
+    return true;
+  }
 }
 
 const fakeSession = { sessionId: "session-1" } as unknown as AgentSession;
@@ -197,7 +208,8 @@ test("bash checks accept only simple complete test commands and exclude environm
   expect(run("tsc --noEmit", result("x", "bash", true, "src/a.ts(1,2): error TS2322: bad", { exitCode: 1 })))
     .toContain("check_fail:fail");
   for (const command of ["echo PASS", "bun test && echo ok", "bun test --skip foo", "bun test --help",
-    "bun test --watch", "bun test --passWithNoTests", "python3 -m pytest", "bash -c 'bun test'"]) {
+    "bun test --watch", "bun test --passWithNoTests", "python3 -m pytest", "bash -c 'bun test'",
+    "pytest --co", "pytest -h", "tsc --noEmit --showConfig"]) {
     expect(run(command, result("x", "bash", false, "PASS", { wallTimeNoticeEmitted: false }))).toEqual([]);
   }
   expect(run("bun test", result("x", "bash", false, "PASS", { outputIncomplete: true }))).toEqual([]);
@@ -241,7 +253,9 @@ test("feedback replaces votes, undo removes only the last rating and keeps objec
   const host = new FakeHost();
   const tracker = new OutcomeTracker(host);
   const message = assistant([], "stop", "done");
-  deliver(tracker, message, "call-1", 1);
+  const objectiveSink = deliver(tracker, message, "call-1", 1, { mainAttempts: 2 });
+  host.emit(objectiveSink);
+  expect(host.signals.some(signal => signal.kind === "retry")).toBe(true);
   const objective = host.signals.length;
   tracker.agentEnd(fakeSession);
   expect(tracker.feedback("solved")).toBe("Recorded task feedback: solved.");
@@ -254,7 +268,8 @@ test("feedback replaces votes, undo removes only the last rating and keeps objec
   expect(tracker.feedback("undo")).toBe("Auto feedback undone.");
   expect(host.signals.filter(signal => signal.kind === "failed")).toEqual([]);
   expect(host.rating).toBe("unknown");
-  expect(host.signals.slice(0, objective)).toEqual([]);
+  expect(host.signals.slice(0, objective).map(signal => signal.kind)).toContain("retry");
+  expect(host.signals).toHaveLength(objective);
   expect(tracker.feedback("prefer")).toBe("Recorded model preference: prefer.");
   expect(host.signals.filter(signal => signal.kind === "prefer")).toHaveLength(1);
   expect(tracker.feedback("avoid")).toBe("Recorded model preference: avoid.");
@@ -262,6 +277,80 @@ test("feedback replaces votes, undo removes only the last rating and keeps objec
   expect(host.signals.filter(signal => signal.kind === "avoid")).toHaveLength(1);
   expect(tracker.feedback("undo")).toBe("Auto feedback undone.");
   expect(host.signals.filter(signal => signal.kind === "avoid")).toEqual([]);
+});
+
+test("direct checks with contradictory exit codes, unrelated green checks and incomplete batches stay uncredited", () => {
+  const host = new FakeHost();
+  const tracker = new OutcomeTracker(host);
+  const write = assistant([{ id: "w1", name: "write", args: { path: "a.ts" } }]);
+  deliver(tracker, write, "call-1", 1);
+  observe(tracker, write, "w1", "write", result("w1", "write", false, "written"));
+  turnEnd(tracker, write, [result("w1", "write", false, "written")]);
+
+  const direct = assistant([{ id: "c1", name: "check" }]);
+  deliver(tracker, direct, "call-2", 2);
+  observe(tracker, direct, "c1", "check", result("c1", "check", false, "passed", { exitCode: 1 }));
+  turnEnd(tracker, direct, [result("c1", "check", false, "passed", { exitCode: 1 })]);
+  expect(host.signals).toEqual([]);
+
+  const red = assistant([{ id: "b1", name: "bash" }]);
+  deliver(tracker, red, "call-3", 3);
+  const redResult = result("b1", "bash", true, "AssertionError: expected 1", { exitCode: 1 });
+  observe(tracker, red, "b1", "bash", redResult, { command: "bun test" });
+  turnEnd(tracker, red, [redResult]);
+  const edit = assistant([{ id: "w2", name: "edit", args: { path: "a.ts" } }]);
+  deliver(tracker, edit, "call-4", 4);
+  observe(tracker, edit, "w2", "edit", result("w2", "edit", false, "edited"));
+  turnEnd(tracker, edit, [result("w2", "edit", false, "edited")]);
+
+  const unrelated = assistant([{ id: "b2", name: "bash" }]);
+  deliver(tracker, unrelated, "call-5", 5);
+  const unrelatedResult = result("b2", "bash", false, "ok", { exitCode: 0 });
+  observe(tracker, unrelated, "b2", "bash", unrelatedResult, { command: "tsc --noEmit" });
+  turnEnd(tracker, unrelated, [unrelatedResult]);
+  expect(host.signals.some(signal => signal.kind === "check_pass")).toBe(false);
+
+  const green = assistant([{ id: "b3", name: "bash" }]);
+  deliver(tracker, green, "call-6", 6);
+  const greenResult = result("b3", "bash", false, "ok", { exitCode: 0 });
+  observe(tracker, green, "b3", "bash", greenResult, { command: "bun test" });
+  turnEnd(tracker, green, [greenResult]);
+  expect(host.signals.find(signal => signal.kind === "repair")).toMatchObject({
+    callId: "call-1", author: "call-4", ordinalStart: 3, ordinalEnd: 6,
+  });
+
+  const laterEdit = assistant([{ id: "w3", name: "write", args: { path: "a.ts" } }]);
+  deliver(tracker, laterEdit, "call-7", 7);
+  observe(tracker, laterEdit, "w3", "write", result("w3", "write", false, "written"));
+  turnEnd(tracker, laterEdit, [result("w3", "write", false, "written")]);
+  expect(host.signals.some(signal => signal.kind === "repair")).toBe(false);
+
+  const batch = assistant([{ id: "w4", name: "write" }, { id: "r1", name: "read" }]);
+  deliver(tracker, batch, "call-8", 8);
+  const writeResult = result("w4", "write", false, "written");
+  observe(tracker, batch, "w4", "write", writeResult);
+  turnEnd(tracker, batch, [writeResult]);
+  const after = assistant([{ id: "c2", name: "check" }]);
+  deliver(tracker, after, "call-9", 9);
+  observe(tracker, after, "c2", "check", result("c2", "check", false, "passed"));
+  turnEnd(tracker, after, [result("c2", "check", false, "passed")]);
+  expect(host.signals.some(signal => signal.kind === "check_pass" && signal.callId === "call-8")).toBe(false);
+});
+
+test("feedback persistence failure leaves votes and objective signals unchanged", () => {
+  const host = new FakeHost();
+  const tracker = new OutcomeTracker(host);
+  const message = assistant([], "stop", "done");
+  const sink = deliver(tracker, message, "call-1", 1, { mainAttempts: 2 });
+  host.emit(sink);
+  tracker.agentEnd(fakeSession);
+  host.fail = true;
+  expect(tracker.feedback("solved")).toBe("Could not update local Auto feedback.");
+  expect(host.rating).toBe("unknown");
+  expect(host.signals.some(signal => signal.kind === "solved")).toBe(false);
+  expect(host.signals.some(signal => signal.kind === "retry")).toBe(true);
+  host.fail = false;
+  expect(tracker.feedback("solved")).toBe("Recorded task feedback: solved.");
 });
 
 test("generic check errors, service bash runs and final incomplete results never count as verification", () => {

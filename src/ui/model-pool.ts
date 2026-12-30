@@ -340,6 +340,10 @@ export function installModelPool(pi: ExtensionAPI, router: InferenceRouter, shad
         const confirmed = await ctx.ui.confirm("Delete local Auto history?",
           "Deletes metrics and learned preferences, not budgets or OMP sessions.");
         if (!confirmed) { ctx.ui.notify("Local Auto history was not deleted.", "info"); return; }
+        if (!ctx.isIdle() || ctx.hasPendingMessages()) {
+          ctx.ui.notify("Wait for the current turn and queued messages before changing learning.", "warning");
+          return;
+        }
       }
       let observation: ObservationStore | undefined;
       try {

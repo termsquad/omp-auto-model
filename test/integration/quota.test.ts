@@ -1,7 +1,7 @@
 import { expect, test } from "bun:test";
 import { mkdtempSync, rmSync } from "node:fs";
 import { join } from "node:path";
-import type { UsageReport } from "@oh-my-pi/pi-ai/usage";
+import type { UsageLimit, UsageReport } from "@oh-my-pi/pi-ai/usage";
 import { cfgOffline } from "@oh-my-pi/pi-coding-agent/config/auxiliary-model-policy";
 import { policySchema } from "../../src/core/policy";
 import { normalizeQuota, quotaFor } from "../../src/core/quota";
@@ -273,6 +273,32 @@ test("quota windows preserve units, reset kind and coherent used/limit while kee
     resetsAt: now + 10 * 86_400_000, durationMs: 30 * 86_400_000, resetKind: "incremental", exhausted: false }],
   route, now, { reservePct: 0, reserveMode: "soft" });
   expect(incremental.admitted).toBe(true);
+
+  const collision = normalizeQuota([{ provider: A, fetchedAt: now, limits: [{
+    id: "explicit", label: "Explicit", scope: { provider: A, windowId: "3600000" },
+    window: { id: "3600000", label: "Explicit", durationMs: 3_600_000, resetsAt: now + 3_600_000 },
+    amount: { unit: "percent", remainingFraction: .8 },
+  }, {
+    id: "duration", label: "Duration", scope: { provider: A },
+    window: { label: "Duration", durationMs: 3_600_000, resetsAt: now + 3_600_000 } as unknown as UsageLimit["window"],
+    amount: { unit: "percent", remainingFraction: .2 },
+  }] }], now);
+  expect(collision).toHaveLength(2);
+  expect(collision.map(window => window.remaining).sort()).toEqual([.2, .8]);
+
+  const conflict = normalizeQuota([{ provider: A, fetchedAt: now, limits: [{
+    id: "a", label: "A", scope: { provider: A, windowId: "same" },
+    window: { id: "same", label: "Same", durationMs: 3_600_000, resetsAt: now + 3_600_000 },
+    amount: { unit: "percent", remainingFraction: .8, used: 20, limit: 100 },
+  }, {
+    id: "b", label: "B", scope: { provider: A, windowId: "same" },
+    window: { id: "same", label: "Same", durationMs: 3_600_000, resetsAt: now + 3_600_000 },
+    amount: { unit: "percent", remainingFraction: .4, used: 60, limit: 100 },
+  }] }], now);
+  expect(conflict).toHaveLength(1);
+  expect(conflict[0]).toMatchObject({ remaining: .4, conflicting: true });
+  expect(conflict[0]!.used).toBeUndefined();
+  expect(conflict[0]!.limit).toBeUndefined();
 });
 
 test("quota snapshot callback runs once per updated destination and never for cached or offline reads", async () => {

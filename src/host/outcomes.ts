@@ -12,6 +12,11 @@ export interface OutcomeHost {
   deleteSignals(entries: readonly { callId: string; kind: ObservationSignalKind }[]): boolean;
   deleteTaskSignals(taskId: string, kinds: readonly ObservationSignalKind[]): boolean;
   setTaskRating(rating: ObservationRating): boolean;
+  commitFeedback(input: {
+    deleteSignals?: readonly { callId: string; kind: ObservationSignalKind }[];
+    signals?: readonly ObservationSignal[];
+    rating?: ObservationRating;
+  }): boolean;
 }
 
 export interface DeliveredCall {
@@ -59,6 +64,7 @@ interface CheckResult {
 
 interface ToolDescriptor {
   assistant: AssistantMessage;
+  batchKey: string;
   pairKey: string;
   pairSignature: string;
   id: string;
@@ -93,6 +99,7 @@ interface TaskTracking {
     repairSequence?: number;
   };
   lastVerified?: { callId: string; signature: string };
+  lastRepair?: { callId: string };
   cleanCandidate?: { callId: string; sequence: number };
   closed: boolean;
 }
@@ -121,9 +128,10 @@ const readTools = /^(?:read|grep|find|glob)$/;
 const nonCapability = /(?:\bpermission denied\b|\bnot permitted\b|\bunauthorized\b|\bforbidden\b|\b401\b|\b402\b|\b429\b|\brate limit\b|\bquota\b|\btimed? ?out\b|\btimeout\b|\bECONN(?:REFUSED|RESET)\b|\bENOTFOUND\b|\bnetwork\b|\babort(?:ed)?\b|\bcancel(?:ed|led)?\b|\bMCP\b|\bunavailable\b)/i;
 const skippedCheck = /\b(?:0 (?:tests?|checks?|assertions?)|no tests?(?: (?:ran|found|executed))?|\b\d+ skipped\b|\bskipped\b)/i;
 const verificationEvidence = /(?:AssertionError\b|ERR_ASSERTION\b|error TS\d+:|FAIL\s+\S+|tests?\s+failed|checks?\s+failed|compilation\s+failed|build\s+failed|type\s+error|SyntaxError\b|ReferenceError\b|TypeError\b|Expected\b[\s\S]*\b(?:received|got|actual|to be|to equal|to contain|to throw)|✗|not ok\s+\d+)/i;
-const disallowedFlag = (token: string) => token === "--help" || token === "--version" || token.startsWith("--list") ||
-  token === "--collect-only" || token === "--dry-run" || token.startsWith("--watch") ||
-  token === "--passWithNoTests" || token === "--no-run" || token.startsWith("--skip");
+const disallowedFlag = (token: string) => token === "--help" || token === "-h" || token === "--version" ||
+  token.startsWith("--list") || token === "--co" || token === "--collect-only" || token === "--dry-run" ||
+  token.startsWith("--watch") || token === "--passWithNoTests" || token === "--no-run" ||
+  token === "--showConfig" || token === "--show-config" || token.startsWith("--skip");
 
 function sha256(value: string): string {
   return new Bun.CryptoHasher("sha256").update(value).digest("hex");
@@ -195,7 +203,10 @@ function checkOutcome(toolName: string, content: ToolResultMessage["content"], i
     return "unknown";
   }
   if (flags.incomplete || flags.service) return "unknown";
-  if (!isError) return skippedCheck.test(text) ? "unknown" : "pass";
+  if (!isError) {
+    if (flags.exitCode !== undefined && flags.exitCode !== 0) return "unknown";
+    return skippedCheck.test(text) ? "unknown" : "pass";
+  }
   return !nonCapability.test(text) && failure === "verification" && verificationEvidence.test(text) ? "fail" : "unknown";
 }
 
@@ -288,8 +299,10 @@ export class OutcomeTracker {
     const text = content.filter(part => part.type === "text").map(part => part.text).join("\n");
     const failure = toolFailure({ content, toolName });
     const pairs = assistantPairs(ctx.assistantMessage);
+    const author = pairs ? this.#authorsByMessage.get(ctx.assistantMessage) ??
+      this.#findAuthor(session, ctx.assistantMessage, pairs) : undefined;
     const descriptor: ToolDescriptor = {
-      assistant: ctx.assistantMessage, pairKey: pairKey(id, toolName),
+      assistant: ctx.assistantMessage, batchKey: author?.callId ?? "", pairKey: pairKey(id, toolName),
       pairSignature: pairs ? pairsSignature(pairs) : "", id, name: toolName, isError,
       mutation: mutationTools.test(toolName) && !isError, used: false,
     };
@@ -327,22 +340,31 @@ export class OutcomeTracker {
 
   #findDescriptor(author: AuthorRecord, message: AssistantMessage, id: string, name: string): ToolDescriptor | undefined {
     const direct = this.#descriptorsByMessage.get(message)?.get(pairKey(id, name));
-    if (direct && !direct.used) return direct;
+    if (direct && !direct.used && direct.batchKey === author.callId) return direct;
     const matches = this.#pendingDescriptors.filter(descriptor => !descriptor.used &&
-      descriptor.id === id && descriptor.name === name && descriptor.pairSignature === author.pairSignature);
+      descriptor.batchKey === author.callId && descriptor.id === id && descriptor.name === name &&
+      descriptor.pairSignature === author.pairSignature);
     return matches.length === 1 ? matches[0] : undefined;
   }
 
-  #expireMessage(message: AssistantMessage): void {
+  #expireMessage(message: AssistantMessage, batchKey?: string): void {
     const map = this.#descriptorsByMessage.get(message);
     if (map) for (const descriptor of map.values()) descriptor.used = true;
-    this.#pendingDescriptors = this.#pendingDescriptors.filter(descriptor => descriptor.assistant !== message);
+    this.#pendingDescriptors = this.#pendingDescriptors.filter(descriptor => {
+      const expired = descriptor.assistant === message || (batchKey !== undefined && descriptor.batchKey === batchKey);
+      if (expired) descriptor.used = true;
+      return !expired;
+    });
   }
 
   #invalidateTask(task: TaskTracking, clearRepair = true): void {
     if (task.lastVerified) {
       this.#host.deleteSignals([{ callId: task.lastVerified.callId, kind: "check_pass" }]);
       task.lastVerified = undefined;
+    }
+    if (task.lastRepair) {
+      this.#host.deleteSignals([{ callId: task.lastRepair.callId, kind: "repair" }]);
+      task.lastRepair = undefined;
     }
     if (task.cleanCandidate) {
       this.#host.deleteSignals([{ callId: task.cleanCandidate.callId, kind: "clean" }]);
@@ -352,7 +374,7 @@ export class OutcomeTracker {
   }
 
   #syntheticDescriptor(message: AssistantMessage, pair: { id: string; name: string },
-    result: ToolResultMessage, pairSignature: string): ToolDescriptor | undefined {
+    result: ToolResultMessage, pairSignature: string, batchKey: string): ToolDescriptor | undefined {
     if (!result.isError) return;
     const content = result.content;
     const text = content.filter(part => part.type === "text").map(part => part.text).join("\n");
@@ -363,7 +385,7 @@ export class OutcomeTracker {
       failure === "invocation") invocation = "invocation_error";
     if (!invocation) return;
     return {
-      assistant: message, pairKey: pairKey(pair.id, pair.name), pairSignature, id: pair.id, name: pair.name,
+      assistant: message, batchKey, pairKey: pairKey(pair.id, pair.name), pairSignature, id: pair.id, name: pair.name,
       isError: true, mutation: false, invocation, used: false,
     };
   }
@@ -386,15 +408,22 @@ export class OutcomeTracker {
       return;
     }
     author.consumed = true;
+    const expire = () => {
+      this.#expireMessage(message, author.callId);
+      this.#expireMessage(author.assistant, author.callId);
+    };
     const active = this.#host.active(session);
     if (!active || active.taskId !== author.taskId || active.generation !== author.generation) {
-      this.#expireMessage(message);
+      expire();
       return;
     }
     const task = this.#tasks.get(author.taskId);
     const incomplete = () => {
-      if (task && pairs.some(pair => mutationTools.test(pair.name))) this.#invalidateTask(task);
-      this.#expireMessage(message);
+      if (task && pairs.some(pair => mutationTools.test(pair.name))) {
+        this.#invalidateTask(task);
+        task.mutations.clear();
+      }
+      expire();
     };
     const results = event.toolResults ?? [];
     if (results.length !== pairs.length) { incomplete(); return; }
@@ -409,7 +438,7 @@ export class OutcomeTracker {
       const result = resultsByKey.get(pairKey(pair.id, pair.name));
       if (!result) { incomplete(); return; }
       let descriptor = this.#findDescriptor(author, message, pair.id, pair.name);
-      if (!descriptor) descriptor = this.#syntheticDescriptor(message, pair, result, author.pairSignature);
+      if (!descriptor) descriptor = this.#syntheticDescriptor(message, pair, result, author.pairSignature, author.callId);
       if (!descriptor || descriptor.isError !== result.isError) { incomplete(); return; }
       if (descriptor.check) {
         const outcome = checkOutcome(pair.name, result.content, result.isError, result.details);
@@ -418,7 +447,7 @@ export class OutcomeTracker {
       batch.push(descriptor);
     }
     for (const descriptor of batch) descriptor.used = true;
-    this.#expireMessage(message);
+    expire();
     for (const descriptor of batch) this.#applyTool(session, author, descriptor);
   }
 
@@ -450,18 +479,25 @@ export class OutcomeTracker {
       return;
     }
     const mutation = [...task.mutations.values()][0]!;
-    task.mutations.clear();
+    const pending = task.pendingRepair;
     if (descriptor.check.outcome === "pass") {
+      if (pending && pending.failedSignature !== descriptor.check.signature) {
+        // An unrelated green check must not consume the correction author
+        // before the failed check is repeated.
+        return;
+      }
+      task.mutations.clear();
       this.#host.emit([this.#signal(mutation.callId, "check_pass", "pass", now, { author: mutation.callId })]);
       let repaired = false;
-      if (task.pendingRepair && task.pendingRepair.failedSignature === descriptor.check.signature) {
-        if (task.pendingRepair.repairCallId) {
-          const repairCallId = task.pendingRepair.repairCallId;
-          this.#host.emit([this.#signal(task.pendingRepair.failedCallId, "repair", "repaired", now, {
-            ordinalStart: task.pendingRepair.failedSequence,
+      if (pending && pending.failedSignature === descriptor.check.signature) {
+        if (pending.repairCallId) {
+          const repairCallId = pending.repairCallId;
+          this.#host.emit([this.#signal(pending.failedCallId, "repair", "repaired", now, {
+            ordinalStart: pending.failedSequence,
             ordinalEnd: author.sequence,
             author: repairCallId,
           })]);
+          task.lastRepair = { callId: pending.failedCallId };
           repaired = true;
         }
         task.pendingRepair = undefined;
@@ -474,21 +510,23 @@ export class OutcomeTracker {
       task.lastVerified = { callId: mutation.callId, signature: descriptor.check.signature };
       return;
     }
-    const repeated = task.pendingRepair?.failedSignature === descriptor.check.signature;
-    this.#host.emit(repeated
-      ? [this.#signal(mutation.callId, "check_fail", "fail", now, { author: mutation.callId })]
-      : [this.#signal(mutation.callId, "check_fail", "fail", now, { author: mutation.callId }),
-        this.#signal(mutation.callId, "first_check_failed", "fail", now, { author: mutation.callId })]);
-    task.cleanCandidate = undefined;
-    if (repeated && task.pendingRepair) {
-      task.pendingRepair.repairCallId = undefined;
-      task.pendingRepair.repairSequence = undefined;
+    task.mutations.clear();
+    const repeated = pending?.failedSignature === descriptor.check.signature;
+    if (pending) {
+      this.#host.emit([this.#signal(mutation.callId, "check_fail", "fail", now, { author: mutation.callId })]);
+      if (repeated) {
+        pending.repairCallId = undefined;
+        pending.repairSequence = undefined;
+      }
     } else {
+      this.#host.emit([this.#signal(mutation.callId, "check_fail", "fail", now, { author: mutation.callId }),
+        this.#signal(mutation.callId, "first_check_failed", "fail", now, { author: mutation.callId })]);
       task.pendingRepair = {
         failedSignature: descriptor.check.signature, failedCallId: mutation.callId,
         failedAuthorKey: `${mutation.modelKey}\0${mutation.effort}`, failedSequence: author.sequence,
       };
     }
+    task.cleanCandidate = undefined;
   }
 
   agentEnd(session: AgentSession, interrupted = false): void {
@@ -571,40 +609,30 @@ export class OutcomeTracker {
     if (action === "undo") {
       const last = votes.history.at(-1);
       if (!last) return "Nothing to undo.";
-      let deleted = false;
-      try { deleted = this.#host.deleteSignals([{ callId: last.callId, kind: last.kind }]); }
-      catch { return failure; }
-      if (!deleted) return failure;
+      const ok = this.#host.commitFeedback({
+        deleteSignals: [{ callId: last.callId, kind: last.kind }],
+        ...(last.category === "rating" ? { rating: "unknown" as const } : {}),
+      });
+      if (!ok) return failure;
       votes.history.pop();
-      if (last.category === "rating") {
-        votes.rating = undefined;
-        if (!this.#host.setTaskRating("unknown")) return failure;
-      } else votes.preference = undefined;
+      if (last.category === "rating") votes.rating = undefined; else votes.preference = undefined;
       return "Auto feedback undone.";
     }
     const now = Date.now();
     if (action === "solved" || action === "failed") {
-      if (votes.rating) {
-        if (!this.#host.deleteSignals([{ callId: votes.rating.callId, kind: votes.rating.kind }])) return failure;
-        votes.rating = undefined;
-        votes.history = votes.history.filter(entry => entry.category !== "rating");
-      }
       const signal = this.#signal(closed.lastCallId, action, action, now, { rating: action, author: closed.lastCallId });
-      if (!this.#host.emit([signal])) return failure;
-      if (!this.#host.setTaskRating(action)) return failure;
+      const deletes = votes.rating ? [{ callId: votes.rating.callId, kind: votes.rating.kind }] : [];
+      if (!this.#host.commitFeedback({ deleteSignals: deletes, signals: [signal], rating: action })) return failure;
       votes.rating = { callId: closed.lastCallId, kind: action };
+      votes.history = votes.history.filter(entry => entry.category !== "rating");
       votes.history.push({ category: "rating", callId: closed.lastCallId, kind: action });
       return `Recorded task feedback: ${action}.`;
     }
-    if (votes.preference) {
-      if (!this.#host.deleteSignals([{ callId: votes.preference.callId, kind: votes.preference.kind }])) return failure;
-      votes.preference = undefined;
-      votes.history = votes.history.filter(entry => entry.category !== "preference");
-    }
-    if (!this.#host.emit([this.#signal(closed.lastCallId, action, action, now, { author: closed.lastCallId })])) {
-      return failure;
-    }
+    const deletes = votes.preference ? [{ callId: votes.preference.callId, kind: votes.preference.kind }] : [];
+    const signal = this.#signal(closed.lastCallId, action, action, now, { author: closed.lastCallId });
+    if (!this.#host.commitFeedback({ deleteSignals: deletes, signals: [signal] })) return failure;
     votes.preference = { callId: closed.lastCallId, kind: action };
+    votes.history = votes.history.filter(entry => entry.category !== "preference");
     votes.history.push({ category: "preference", callId: closed.lastCallId, kind: action });
     return `Recorded model preference: ${action}.`;
   }

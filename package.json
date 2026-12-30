@@ -1,7 +1,7 @@
 {
   "name":"omp-auto-model", "version":"0.1.0-beta.1", "type":"module", "license":"MIT",
   "description":"Adaptive, policy-aware main agent routing for Oh My Pi",
-  "repository":"github:termsquad/omp-auto-model",
+  "repository":{"type":"git","url":"git+https://github.com/termsquad/omp-auto-model.git"},
   "engines":{"bun":"1.5.0"},
   "bin":{"omp-auto":"./src/cli.ts"},
   "files":["src","LICENSE","README.md"],

@@ -41,23 +41,36 @@ function remainingOf(amount: UsageAmount): number | undefined {
 
 export function normalizeQuota(reports: readonly UsageReport[], now: number): QuotaWindow[] {
   const groups = new Map<string, QuotaWindow>();
+  const unknown = new Map<string, QuotaWindow>();
   for (const report of reports) {
-    if (!Number.isFinite(report.fetchedAt) || report.fetchedAt < 0 || report.fetchedAt > now + 30_000) continue;
+    const dated = Number.isFinite(report.fetchedAt) && report.fetchedAt >= 0 && report.fetchedAt <= now + 30_000;
     for (const limit of report.limits) {
       const { scope } = limit;
       if (scope.provider !== report.provider) continue;
-      const remaining = limit.status === "exhausted" ? 0 : remainingOf(limit.amount);
-      if (remaining === undefined) continue;
       const { resetsAt, durationMs } = limit.window ?? {};
-      if ((durationMs !== undefined && (!Number.isFinite(durationMs) || durationMs <= 0)) ||
-          (resetsAt !== undefined && (!Number.isFinite(resetsAt) || resetsAt < 0))) continue;
+      const validWindow = (durationMs === undefined || (Number.isFinite(durationMs) && durationMs > 0)) &&
+        (resetsAt === undefined || (Number.isFinite(resetsAt) && resetsAt >= 0));
+      const measured = limit.status === "exhausted" ? 0 : limit.amount && remainingOf(limit.amount);
+      // Keep unverifiable windows in scope. An undated sample cannot
+      // supersede a dated exhaustion or be superseded by a positive balance.
+      const remaining = dated && validWindow && (limit.status !== "unknown" || measured === 0) ? measured : undefined;
       const key = JSON.stringify([scope.provider, scope.orgId, scope.projectId,
         scope.accountId, scope.modelId, scope.tier, scope.sharedGroup,
-        scope.windowId ?? limit.window?.id ?? durationMs ?? limit.id, limit.amount.unit]);
-      const previous = groups.get(key);
-      if (previous && (previous.fetchedAt > report.fetchedAt || (previous.fetchedAt === report.fetchedAt && previous.remaining! <= remaining))) continue;
-      groups.set(key, { scope, fetchedAt: report.fetchedAt, remaining, resetsAt, durationMs, exhausted: remaining === 0 });
+        scope.windowId ?? limit.window?.id ?? durationMs ?? limit.id, limit.amount?.unit, dated]);
+      const readings = remaining === undefined ? unknown : groups;
+      const previous = readings.get(key);
+      const fetchedAt = dated ? report.fetchedAt : now;
+      if (previous && (previous.fetchedAt > fetchedAt || (previous.fetchedAt === fetchedAt &&
+          (remaining === undefined || previous.remaining! <= remaining)))) continue;
+      readings.set(key, { scope, fetchedAt, remaining, exhausted: remaining === 0,
+        resetsAt: validWindow ? resetsAt : undefined, durationMs: validWindow ? durationMs : undefined });
     }
+  }
+  // Only a newer valid measurement of this same window can clear uncertainty.
+  // Never replace a measured zero with a reading that would allow soft mode.
+  for (const [key, missing] of unknown) {
+    const known = groups.get(key);
+    if (!known || (!known.exhausted && missing.fetchedAt >= known.fetchedAt)) groups.set(key, missing);
   }
   return [...groups.values()];
 }
@@ -69,6 +82,7 @@ export function quotaFor(windows: readonly QuotaWindow[], route: { provider: str
   const strict = reserve.reserveMode === "strict";
   let worst: QuotaDecision | undefined;
   let stale = false;
+  let unknown = false;
   let accountScoped = false;
   let matchedAccount = false;
   for (const record of windows) {
@@ -82,8 +96,8 @@ export function quotaFor(windows: readonly QuotaWindow[], route: { provider: str
     if (record.exhausted && record.resetsAt !== undefined && record.resetsAt > now) {
       return { mode: "exhausted", score: 0, admitted: false, remaining: 0, resetsAt: record.resetsAt };
     }
+    if (!fraction(record.remaining)) { unknown = true; continue; }
     if ((record.resetsAt !== undefined && record.resetsAt <= now) || now - record.fetchedAt > 300_000) { stale = true; continue; }
-    if (record.remaining === undefined) continue;
     const remaining = record.remaining;
     if (remaining === 0) return { mode: "exhausted", score: 0, admitted: false, remaining, resetsAt: record.resetsAt };
     const duration = record.durationMs ?? (record.resetsAt === undefined ? undefined : 30 * DAY);
@@ -93,7 +107,7 @@ export function quotaFor(windows: readonly QuotaWindow[], route: { provider: str
     const decision: QuotaDecision = { mode: "confirmed", score: pace / (1 + pace), admitted, remaining, resetsAt: record.resetsAt };
     if (!worst || !admitted || decision.score < worst.score) worst = decision;
   }
+  if (strict && (unknown || (accountScoped && !matchedAccount))) return { mode: "unknown", score: 0, admitted: false };
   if (stale) return { mode: "stale", score: Math.min(worst?.score ?? 1, 0.1), admitted: !strict && (worst?.admitted ?? true) };
-  if (strict && accountScoped && !matchedAccount) return { mode: "unknown", score: 0, admitted: false };
   return worst ?? { mode: "unknown", score: 0.15, admitted: !strict };
 }

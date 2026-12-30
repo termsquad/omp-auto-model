@@ -297,8 +297,8 @@ export class InferenceRouter {
       }
       const next = ranked[rankIndex++];
       if (!next) break;
-      visited.add(next.key);
       const tried = await this.#attempt(session, alias, context, options, next, output, local.stage === "recover", credentialRetry);
+      visited.add(next.key);
       const retryKind = credentialRetry?.kind;
       credentialRetry = undefined;
       if (tried.kind === "skipped") {
@@ -408,24 +408,46 @@ export class InferenceRouter {
     // Keep OMP's credential cascade, overrides and same-account 401 recovery.
     // accountIds is a preference, not an authorization boundary: verify the
     // actual row below, and never write an automatic choice as a user's pin.
+    const stillAllowed = () => this.#owns(session, options) && session.sessionId === sessionId &&
+      this.store.read().revision === snapshot.revision && session.settings.revision === settingsRevision;
+    const pin = () => auth.sessions.sticky?.(model.provider, sessionId);
+    const resolve = async (preferred?: number) => {
+      const target = preferred === undefined ? undefined : auth.credentials.list(model.provider).find(item => item.id === preferred);
+      const accountId = target?.credential.type === "oauth" ? target.credential.accountId : undefined;
+      if (preferred !== undefined && (!accountId || target?.disabledCause || !auth.sessions.permits(model.provider, sessionId, preferred))) return;
+      const resolver = accountId ? createApiKeyResolver({
+        authStorage: auth,
+        getApiKeyWithCredentialForProvider: (name, id, request) => auth.keys.getWithCredential(name, id, {
+          ...request, accountIds: [accountId], recordAffinity: false, signal: options.signal,
+        }),
+      }, model.provider, { sessionId, baseUrl: model.baseUrl, modelId: model.id }) : registry.resolver(model, sessionId);
+      let selected: ApiKeyResolution;
+      try {
+        selected = retry ? await retry.resolve() : await resolver({ lastChance: false, error: undefined, signal: options.signal });
+      } catch { return; }
+      if (preferred !== undefined && (idOf(selected) !== preferred || !resolvedApiKeyBearer(selected))) return;
+      return { selected, resolver, accountId };
+    };
     const preferred = retry ? undefined : route.quota.credentialId;
-    const target = preferred === undefined ? undefined : auth.credentials.list(model.provider).find(item => item.id === preferred);
-    const accountId = target?.credential.type === "oauth" ? target.credential.accountId : undefined;
-    if (preferred !== undefined && (!accountId || target?.disabledCause || !auth.sessions.permits(model.provider, sessionId, preferred))) {
-      return { kind: "skipped" };
+    const pinned = preferred !== undefined && pin()?.explicit;
+    let resolved = await resolve(preferred);
+    let reserve = provider;
+    // Resolution has not bought an inference or touched the stream. Exhaust
+    // eligible rows once, never a user pin or a post-response auth retry.
+    if (!resolved && preferred !== undefined && !pinned) {
+      const failed = new Set([preferred]);
+      if (provider.reserveMode === "soft") reserve = { ...provider, reserveMode: "strict", reservePct: 0 };
+      while (!resolved && stillAllowed()) {
+        const sibling = this.#quota.rank(session, admitted, reserve, Date.now(), failed);
+        if (!sibling.admitted || sibling.credentialId === undefined) break;
+        failed.add(sibling.credentialId);
+        resolved = await resolve(sibling.credentialId);
+        if (resolved) route.quota = sibling;
+      }
     }
-    const resolver = accountId ? createApiKeyResolver({
-      authStorage: auth,
-      getApiKeyWithCredentialForProvider: (name, id, request) => auth.keys.getWithCredential(name, id, {
-        ...request, accountIds: [accountId], recordAffinity: false, signal: options.signal,
-      }),
-    }, model.provider, { sessionId, baseUrl: model.baseUrl, modelId: model.id }) : registry.resolver(model, sessionId);
-    let selected: ApiKeyResolution;
-    try {
-      selected = retry ? await retry.resolve() : await resolver({ lastChance: false, error: undefined, signal: options.signal });
-    } catch { return { kind: "skipped" }; }
+    if (!resolved) return { kind: "skipped" };
+    const { selected, resolver, accountId } = resolved;
     const credentialId = idOf(selected);
-    if (preferred !== undefined && credentialId !== preferred) return { kind: "skipped", reason: quotaBlock };
     if (retry && (credentialId === undefined || (credentialId === retry.credentialId) !== (retry.kind === "refresh"))) return { kind: "skipped" };
     const bearer = resolvedApiKeyBearer(selected);
     if (provider.billing !== "local" && !bearer) return { kind: "skipped" };
@@ -436,12 +458,12 @@ export class InferenceRouter {
         (provider.billing === "subscription" && !provider.hardCapConfirmed &&
         (!row || (row.credential.type !== "oauth" && row.credential.source !== "login")))) return { kind: "skipped" };
     const blocked = () => {
+      const sticky = pin();
+      if (sticky?.explicit && sticky.credentialId !== credentialId) return true;
       if (credentialId === undefined) return false;
       if (!auth.sessions.permits(model.provider, sessionId, credentialId)) return true;
       const active = findCredential();
       if (!active || active.disabledCause || (planRate && active.credential.type !== "oauth")) return true;
-      const sticky = auth.sessions.sticky?.(model.provider, sessionId);
-      if (sticky?.explicit && sticky.credentialId !== credentialId) return true;
       if (accountId && (active.credential.type !== "oauth" || active.credential.accountId !== accountId ||
           (admitted.model.accountAccess && !Object.hasOwn(admitted.model.accountAccess, accountId)))) return true;
       return auth.limits.credentialBlocks(model.provider, sessionId, model.id).some(block =>
@@ -451,12 +473,11 @@ export class InferenceRouter {
     const effectiveQuota = () => {
       const current = findCredential()?.credential;
       return quotaFor(this.#quota.windows(admitted), { provider: model.provider, modelId: model.id,
-        accountId: current?.type === "oauth" ? current.accountId : undefined }, Date.now(), provider);
+        accountId: current?.type === "oauth" ? current.accountId : undefined }, Date.now(), reserve);
     };
     if (!effectiveQuota().admitted) return { kind: "skipped", reason: quotaBlock };
     const recheck = () => {
-      if (!this.#owns(session, options) || this.store.read().revision !== snapshot.revision || session.settings.revision !== settingsRevision ||
-          blocked() || !effectiveQuota().admitted) {
+      if (!stillAllowed() || blocked() || !effectiveQuota().admitted) {
         throw new Error("Auto authorization changed before dispatch.");
       }
     };

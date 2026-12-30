@@ -8,7 +8,7 @@ import { normalizeQuota, quotaFor } from "../../src/core/quota";
 import { modelOrigin } from "../../src/host/catalog";
 import { UsageLedger } from "../../src/runtime/ledger";
 import { PolicyStore } from "../../src/runtime/policy-store";
-import { A, B } from "../fixtures/omp-contract";
+import { A, B, CALL_ID } from "../fixtures/omp-contract";
 import { sdk } from "../fixtures/sdk-contract";
 
 function report(accountId: string, remainingFraction: number, now: number): UsageReport {
@@ -39,6 +39,107 @@ test("strict zero requires a current positive balance; soft zero still permits u
   expect(quotaFor(normalizeQuota([report("user", 0, now)], now), route, now, strict)).toMatchObject({ mode: "exhausted", admitted: false });
   expect(quotaFor([], route, now, { ...strict, reserveMode: "soft" }).admitted).toBe(true);
 });
+
+test("strict quota requires evidence for every applicable window, regardless of report order", () => {
+  const now = Date.UTC(2026, 0, 5);
+  const route = { provider: A, modelId: "shared", accountId: "user" };
+  const valid = report("user", .8, now);
+  const weekly = { id: "week", label: "Weekly", scope: { provider: A, shared: true },
+    amount: { unit: "percent" as const, remainingFraction: .9 } };
+  const check = (reports: UsageReport[], reservePct = 0, reserveMode: "soft" | "strict" = "strict") =>
+    quotaFor(normalizeQuota(reports, now), route, now, { reserveMode, reservePct });
+  const unknown: UsageReport = { provider: A, fetchedAt: now, limits: [{ ...weekly, status: "unknown" }] };
+  for (const invalid of [
+    unknown,
+    { ...unknown, limits: [{ ...weekly, amount: { unit: "requests" as const } }] },
+    { ...unknown, limits: [{ ...weekly, amount: { ...weekly.amount, remainingFraction: NaN } }] },
+    { ...unknown, limits: [{ ...weekly, amount: { ...weekly.amount, usedFraction: .8 } }] },
+    { ...unknown, limits: [{ ...weekly, window: { id: "week", label: "Weekly", durationMs: -1 } }] },
+    { ...unknown, limits: [{ ...weekly, window: { id: "week", label: "Weekly", resetsAt: Infinity } }] },
+    { ...unknown, fetchedAt: now + 31_000, limits: [weekly] },
+  ]) {
+    expect(check([valid, invalid])).toMatchObject({ mode: "unknown", admitted: false });
+    expect(check([invalid, valid], 15)).toMatchObject({ mode: "unknown", admitted: false });
+    expect(check([valid, invalid], 0, "soft").admitted).toBe(true);
+    expect(check([invalid, report("user", 0, now)])).toMatchObject({ mode: "exhausted", admitted: false });
+  }
+  for (const scope of [{ provider: A, accountId: "other" }, { provider: A, modelId: "other" }]) {
+    expect(check([valid, { ...unknown, limits: [{ ...unknown.limits[0]!, scope }] }])).toMatchObject({ mode: "confirmed", admitted: true });
+  }
+  const known = { ...unknown, limits: [weekly] };
+  expect(check([known, unknown])).toMatchObject({ mode: "unknown", admitted: false });
+  expect(check([unknown, known])).toMatchObject({ mode: "unknown", admitted: false });
+  expect(check([known, { ...unknown, fetchedAt: now + 1 }]).admitted).toBe(false);
+  expect(check([unknown, { ...known, fetchedAt: now + 1 }]).admitted).toBe(true);
+  const spent = { ...known, limits: [{ ...weekly, status: "exhausted" as const }] };
+  for (const reports of [[unknown, spent], [spent, { ...unknown, fetchedAt: now + 1 }]]) {
+    expect(check(reports, 0, "soft")).toMatchObject({ mode: "exhausted", admitted: false });
+  }
+});
+
+for (const mode of ["throws", "empty", "wrong-row", "all-fail", "pin", "new-pin", "revoked", "billing", "exhausted", "unknown"] as const) {
+  test(`pre-send credential recovery after a tool: ${mode}`, async () => {
+    const lookups: string[] = [];
+    const succeeds = mode === "throws" || mode === "empty" || mode === "wrong-row";
+    const { trace, messages } = await sdk("continuity", {
+      launcher: true, productRouter: true, model: `${A}/shared`, prompt: "Fix a typo",
+      async beforePrompt(session) {
+        const store = new PolicyStore(session.sessionManager.getCwd());
+        const auth = session.modelRegistry.authStorage;
+        store.save(store.read(), policySchema.parse({ version: 1, routing: { maxAttempts: 1 },
+          providers: { [A]: { enabled: true, originHash: modelOrigin(`https://${A}.invalid`)!.originHash,
+            billing: "subscription", coverage: "capped-plan", hardCapConfirmed: true, budget: { period: "day", maxRequests: 2 },
+            reserveMode: mode === "unknown" ? "soft" : "strict" } },
+          models: { [`${A}/shared`]: { enabled: true, tier: 3 } },
+        }));
+        auth.keys.removeConfig(A);
+        await auth.credentials.set(A, ["primary", "backup"].map(accountId => ({
+          type: "oauth" as const, accountId, access: `fixture-${accountId}`, refresh: "fixture-refresh", expires: Date.now() + 600_000,
+        })));
+        const [primary, backup] = auth.credentials.list(A);
+        if (mode === "pin") expect(auth.sessions.pin(A, session.sessionId, primary!.id)).toBe(true);
+        auth.usage.providerFor = () => ({}) as NonNullable<ReturnType<typeof auth.usage.providerFor>>;
+        auth.usage.reports = async () => {
+          const now = Date.now();
+          return [report("primary", .9, now), report("backup", mode === "exhausted" ? 0 : mode === "unknown" ? NaN : .6, now)];
+        };
+        await session.prompt("/auto on");
+        const native = auth.keys.getWithCredential.bind(auth.keys);
+        auth.keys.getWithCredential = async (provider, id, options) => {
+          if (provider !== A) return native(provider, id, options);
+          const account = options?.accountIds?.[0] ?? "unspecified";
+          lookups.push(account);
+          if (lookups.length === 1) return { apiKey: "fixture-primary", credentialId: primary!.id };
+          if (account === "primary") {
+            if (mode === "empty") return;
+            if (mode === "wrong-row") return { apiKey: "fixture-backup", credentialId: backup!.id };
+            throw new Error("OAuth refresh unavailable");
+          }
+          if (mode === "new-pin") auth.sessions.pin(A, session.sessionId, primary!.id);
+          if (mode === "revoked") auth.sessions.restrict(A, session.sessionId, []);
+          if (mode === "billing") {
+            const snapshot = store.read();
+            snapshot.policy.providers[A]!.budget = { period: "day", maxRequests: 1, reserveUsd: 0, reserveFor: [] };
+            store.save(snapshot, snapshot.policy);
+          }
+          if (mode === "all-fail") return;
+          return { apiKey: "fixture-backup", credentialId: backup!.id };
+        };
+      },
+      async afterPrompt(session) {
+        const ledger = new UsageLedger(new PolicyStore(session.sessionManager.getCwd()).directory);
+        try { expect(ledger.totals(A, "day")).toMatchObject({ requests: succeeds ? 2 : 1, unresolved: 0 }); }
+        finally { ledger.close(); }
+      },
+    });
+    expect(lookups).toEqual(mode === "pin" || mode === "exhausted" || mode === "unknown"
+      ? ["primary", "primary"] : ["primary", "primary", "backup"]);
+    expect(trace.filter(entry => entry.event === "effect")).toEqual([{ event: "effect", id: CALL_ID }]);
+    const sends = trace.filter(entry => entry.event === "send").map(entry => [entry.provider, entry.results]);
+    expect(sends).toEqual(succeeds ? [[A, []], [A, [CALL_ID]]] : [[A, []]]);
+    expect(messages.at(-1)).toMatchObject({ role: "assistant", stopReason: succeeds ? "stop" : "aborted" });
+  });
+}
 
 for (const mode of ["exact", "wrong-account", "better-pace", "pinned", "restricted", "revoked", "mismatch", "offline", "metered"] as const) {
   test(`/auto usage refresh respects destination permissions and ${mode}`, async () => {

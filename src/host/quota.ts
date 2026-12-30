@@ -31,26 +31,29 @@ export class QuotaCache {
       const windows = this.#reports.get(cacheKey(provider, grant.originHash))?.windows ?? empty;
       let active = 0;
       let exhausted = 0;
+      let unknown = 0;
       for (const window of windows) {
+        if (window.remaining === undefined) { unknown++; continue; }
         const current = now - window.fetchedAt <= 300_000 && (window.resetsAt === undefined || window.resetsAt > now);
         if (current) active++;
         if (window.exhausted && (current || (window.resetsAt ?? 0) > now)) exhausted++;
       }
-      const state = active ? `${active} current quota ${active === 1 ? "window" : "windows"}` : windows.length ? "Stale quota" : "Quota unknown";
-      lines.push(`${provider} · ${state}${exhausted ? ` · ${exhausted} exhausted` : ""} · ${grant.reservePct}% ${grant.reserveMode} reserve` +
+      const state = active ? `${active} current quota ${active === 1 ? "window" : "windows"}` : windows.length > unknown ? "Stale quota" : "Quota unknown";
+      lines.push(`${provider} · ${state}${unknown ? ` · ${unknown} unknown` : ""}${exhausted ? ` · ${exhausted} exhausted` : ""} · ${grant.reservePct}% ${grant.reserveMode} reserve` +
         (grant.hardCapConfirmed && !grant.allowOverage ? " · Hard cap confirmed" : ""));
       for (const window of windows.slice(0, 5)) {
         const stale = now - window.fetchedAt > 300_000 || (window.resetsAt !== undefined && window.resetsAt <= now);
         const scope = window.scope.sharedGroup ? "shared" : window.scope.modelId ? "model" : window.scope.accountId ? "account" : "provider";
         const reset = window.resetsAt !== undefined && window.resetsAt <= 8.64e15 ? new Date(window.resetsAt).toISOString() : "unknown";
         const left = window.remaining === undefined ? "unknown" : `${(window.remaining * 100).toFixed(1)}% left`;
-        lines.push(`  OMP · ${scope} · ${stale ? "stale" : "confirmed"} · ${left} · reset ${reset}`);
+        const status = window.remaining === undefined ? "unverified" : stale ? "stale" : "confirmed";
+        lines.push(`  OMP · ${scope} · ${status} · ${left} · reset ${reset}`);
       }
     }
     return lines.join("\n") || "No approved provider quota to show. Open /auto models to review your pool.";
   }
 
-  rank(session: AgentSession, candidate: Candidate, reserve: ProviderPolicy, now: number) {
+  rank(session: AgentSession, candidate: Candidate, reserve: ProviderPolicy, now: number, excluded?: ReadonlySet<number>) {
     const windows = this.windows(candidate);
     const { provider, id: modelId } = candidate.model;
     if (!windows.some(({ scope }) => scope.accountId !== undefined && (!scope.modelId || scope.modelId === modelId))) {
@@ -62,7 +65,7 @@ export class QuotaCache {
     const access = candidate.model.accountAccess;
     let best: ReturnType<typeof quotaFor> | undefined;
     for (const row of auth.credentials.list(provider)) {
-      if (row.disabledCause || row.credential.type !== "oauth" || !row.credential.accountId ||
+      if (excluded?.has(row.id) || row.disabledCause || row.credential.type !== "oauth" || !row.credential.accountId ||
           (sticky?.explicit && sticky.credentialId !== row.id) ||
           (access && !Object.hasOwn(access, row.credential.accountId)) ||
           !auth.sessions.permits(provider, session.sessionId, row.id) ||

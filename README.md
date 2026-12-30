@@ -59,7 +59,9 @@ Auto evaluates difficulty, reasoning and task type separately. Below 65% confide
 
 Only choose **Subscription with confirmed hard cap** if your plan prevents extra charges. Use OMP sign-in, not an API key, for Codex, Claude, Stencil Pass and fixed Fireworks Nexus Standard models. Confirm each Claude model individually. A listed price is not proof of coverage. Nexus Auto and premium lanes are excluded.
 
-With multiple sign-ins, Auto prefers an authorized account with more quota headroom before sending. An explicit OMP account pin takes priority. **Require verifiable remaining quota** blocks unknown, stale or exhausted balances even with a 0% reserve. A dollar budget does not measure subscription credits.
+With multiple sign-ins, Auto prefers an authorized account with more quota headroom. If that sign-in fails before sending, Auto can use another eligible account with confirmed quota for the same model. It won’t override an explicit OMP account pin.
+
+**Require verifiable remaining quota** checks every applicable window, even with a 0% reserve. A healthy daily balance can’t override an unknown, stale or exhausted weekly limit. A dollar budget does not measure subscription credits.
 
 Pay per use is off by default. It requires a UTC monthly budget and individual rate approval for a supported OpenAI Responses snapshot (`gpt-4o-2024-05-13`, `2024-08-06` or `2024-11-20`), not Codex. Only standard text and local function tools qualify. Confirm rates only if they are guaranteed ceilings. Auto reserves the full input window and output allowance before sending. Missing usage keeps that reservation until the period ends. This local limit cannot cap spending in other clients.
 

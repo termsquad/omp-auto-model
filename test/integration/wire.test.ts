@@ -248,7 +248,7 @@ test.each([
 
 test.each([
   ["openai-codex", "oauth", undefined], ["openai-codex", "api-key", undefined],
-  ["openai-codex", "oauth", 1024], ["openai-codex", "rotate", undefined],
+  ["openai-codex", "oauth", 1024], ["openai-codex", "rotate", undefined], ["openai-codex", "recover", undefined],
   ["anthropic", "oauth", 1024], ["anthropic", "api-key", 1024],
 ] as const)("bundled %s %s: require OAuth and enforce output cap %s", async (provider, login, outputTokenCap) => {
   const claude = provider === "anthropic";
@@ -256,6 +256,7 @@ test.each([
   const base = claude ? "https://api.anthropic.com" : "https://chatgpt.com/backend-api";
   const path = claude ? "/v1/messages" : "/codex/responses";
   const token = claude ? "sk-ant-oat-synthetic-only" : "synthetic-codex-token";
+  const accounts: string[] = [];
   const destinations: string[] = [];
   const originalFetch = globalThis.fetch;
   try {
@@ -266,14 +267,22 @@ test.each([
         const auth = session.modelRegistry.authStorage;
         auth.usage.reports = async () => null;
         const oauth = { type: "oauth" as const, access: token, refresh: "synthetic-only", expires: Date.now() + 600_000, accountId: "synthetic" };
-        if (login === "rotate") {
-          await auth.credentials.set(provider, [{ ...oauth, accountId: "empty", access: "synthetic-empty" }, oauth]);
-          const empty = auth.credentials.list(provider)[0]!.id;
-          expect(auth.sessions.pin(provider, session.sessionId, empty, { restoredAtMs: Date.now() })).toBe(true);
-          auth.usage.reports = async () => ["empty", "synthetic"].map(accountId => ({
+        if (login === "rotate" || login === "recover") {
+          await auth.credentials.set(provider, [{ ...oauth, accountId: "first", access: "synthetic-first" }, oauth]);
+          const first = auth.credentials.list(provider)[0]!.id;
+          expect(auth.sessions.pin(provider, session.sessionId, first, { restoredAtMs: Date.now() })).toBe(true);
+          auth.usage.reports = async () => ["first", "synthetic"].map(accountId => ({
             provider, fetchedAt: Date.now(), limits: [{ id: "balance", label: "Plan", scope: { provider, accountId },
-              amount: { unit: "percent", remainingFraction: accountId === "empty" ? 0 : .9 } }],
+              amount: { unit: "percent", remainingFraction: accountId === "synthetic" ? .9 : login === "rotate" ? 0 : 1 } }],
           }));
+          const native = auth.keys.getWithCredential.bind(auth.keys);
+          auth.keys.getWithCredential = async (name, id, options) => {
+            if (name === provider && options?.accountIds?.length) {
+              accounts.push(options.accountIds[0]!);
+              if (login === "recover" && options.accountIds[0] === "first") throw new Error("Unavailable sign-in");
+            }
+            return native(name, id, options);
+          };
         } else if (login === "oauth") await auth.credentials.set(provider, oauth);
         else auth.keys.setRuntime(provider, token);
         globalThis.fetch = Object.assign(async (input: string | URL | Request, init?: RequestInit) => {
@@ -307,7 +316,7 @@ test.each([
         const store = new PolicyStore(session.sessionManager.getCwd());
         store.save(store.read(), policySchema.parse({ version: 1, routing: { outputTokenCap },
           providers: { [provider]: {
-            reserveMode: login === "rotate" ? "strict" : "soft",
+            reserveMode: login === "rotate" || login === "recover" ? "strict" : "soft",
             enabled: true, billing: "subscription", coverage: "capped-plan", hardCapConfirmed: true, originHash: modelOrigin(base)!.originHash,
           } }, models: { [`${provider}/${modelId}`]: { enabled: true, tier: 2, covered: claude } },
         }));
@@ -316,6 +325,7 @@ test.each([
       },
     });
     expect(model?.provider).toBe(ALIAS);
+    if (login === "recover") expect(accounts).toEqual(["first", "synthetic"]);
     // Codex omits the output limit on the wire, so a requested cap must block it.
     if (login !== "api-key" && (claude || outputTokenCap === undefined)) {
       expect(destinations).toEqual([`${base}${path}`]);

@@ -33,6 +33,7 @@ export interface CallNeeds {
   requiresTools: boolean;
   failure?: "environment" | "invocation" | "verification" | "tool";
   inherited?: boolean;
+  retargeted?: boolean;
   repetitions?: number;
 }
 
@@ -65,7 +66,7 @@ const environmentError = /^(?:error:\s*)?(?:spawn(?:Sync)? \S+ ENOENT\b|(?:EACCE
 const invocationError = /^(?:error:\s*)?(?:validation failed for tool\b|invalid arguments for tool\b|tool \S+ not found\b|auto skipped a repeated tool call\b)/i;
 const projectError = /^(?:AssertionError\b|(?:\S+\(\d+,\d+\):\s*)?error TS\d+:|FAIL\s+\S+)/im;
 
-function toolFailure(message: ToolResultMessage): NonNullable<CallNeeds["failure"]> {
+export function toolFailure(message: Pick<ToolResultMessage, "content" | "toolName">): NonNullable<CallNeeds["failure"]> {
   const block = message.content.find(part => part.type === "text");
   const text = block?.text.slice(0, 1024).trimStart() ?? "";
   if (invocationError.test(text)) return "invocation";
@@ -205,7 +206,8 @@ export function deriveCall(context: Context, previous?: TaskState, originals?: r
     floor = task.critical ? 4 : 2;
   } else if (reads > 0) stage = "explore";
   if (vision && floor === 1) { floor = 2; kind = "vision"; }
-  return { task, stage, kind, floor, vision, requiresTools, failure: failureKind, inherited, repetitions };
+  return { task, stage, kind, floor, vision, requiresTools, failure: failureKind, inherited,
+    ...(newTarget ? { retargeted: true } : {}), repetitions };
 }
 
 export interface Route extends Candidate {
@@ -287,9 +289,11 @@ function toolHistory(messages: Context["messages"]) {
   };
 }
 
+export type ContextLimits = Map<Model, { tokens: number; room: number; output: number; messages: Context["messages"] } | null>;
+
 // Measurements belong to one immutable inference. Never trust a previous
 // provider's usage anchor as the token count of a different projection.
-export function measureContext(input: SelectionInput) {
+export function measureContext(input: SelectionInput): ContextLimits {
   const { context } = input;
   const framing = [...(context.systemPrompt ?? [])];
   for (const tools of [context.tools, context.inactiveTools, context.supersededTools]) {
@@ -298,7 +302,7 @@ export function measureContext(input: SelectionInput) {
     for (const tool of tools ?? []) framing.push(tool.name, tool.description, JSON.stringify(tool.parameters) ?? "");
   }
   const history = toolHistory(context.messages);
-  const limits = new Map<Model, { tokens: number; room: number; output: number; messages: Context["messages"] } | null>();
+  const limits: ContextLimits = new Map();
   for (const { model } of input.candidates) {
     if (!model.contextWindow || !model.maxTokens || limits.has(model)) continue;
     const window = Math.min(input.contextCap ?? Infinity, input.policy.routing.contextWindowCap ?? Infinity, model.contextWindow);

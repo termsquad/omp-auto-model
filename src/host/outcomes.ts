@@ -1,0 +1,515 @@
+import type { AfterToolCallContext, AfterToolCallResult, AgentMessage } from "@oh-my-pi/pi-agent-core";
+import type { AssistantMessage, ToolResultMessage } from "@oh-my-pi/pi-ai";
+import type { AgentSession } from "@oh-my-pi/pi-coding-agent/session/agent-session";
+import { toolFailure } from "../core/decision";
+import type { ObservationRating, ObservationSignal, ObservationSignalKind } from "../runtime/observations";
+
+export type FeedbackAction = "solved" | "failed" | "prefer" | "avoid" | "undo";
+
+export interface OutcomeHost {
+  active(session: AgentSession): { taskId: string; generation: number } | undefined;
+  emit(signals: readonly ObservationSignal[]): void;
+  deleteSignals(entries: readonly { callId: string; kind: ObservationSignalKind }[]): void;
+  deleteTaskSignals(taskId: string, kinds: readonly ObservationSignalKind[]): void;
+  setTaskRating(rating: ObservationRating): void;
+}
+
+export interface DeliveredCall {
+  session: AgentSession;
+  callId: string;
+  taskId: string;
+  sequence: number;
+  generation: number;
+  modelKey: string;
+  effort: string;
+  tier: number;
+  assistant: AssistantMessage;
+  base?: { key: string; effort: string; tier: number };
+  effective?: { key: string; effort: string; tier: number };
+  mainAttempts: number;
+  preference?: "speed" | "quality";
+  sink: ObservationSignal[];
+}
+
+interface TurnEndEvent {
+  message: AgentMessage;
+  toolResults: ToolResultMessage[];
+}
+
+interface AuthorRecord {
+  sessionId: string;
+  taskId: string;
+  callId: string;
+  generation: number;
+  sequence: number;
+  modelKey: string;
+  effort: string;
+  tier: number;
+  pairs: readonly { id: string; name: string }[];
+  pairSignature: string;
+  assistant: AssistantMessage;
+  consumed: boolean;
+}
+
+interface CheckResult {
+  signature: string;
+  outcome: "pass" | "fail" | "unknown";
+}
+
+interface ToolDescriptor {
+  assistant: AssistantMessage;
+  pairKey: string;
+  pairSignature: string;
+  id: string;
+  name: string;
+  isError: boolean;
+  mutation: boolean;
+  check?: CheckResult;
+  invocation?: "invocation_error" | "loop";
+  used: boolean;
+}
+
+interface MutationAuthor {
+  callId: string;
+  modelKey: string;
+  effort: string;
+  tier: number;
+  sequence: number;
+}
+
+interface TaskTracking {
+  taskId: string;
+  generation: number;
+  sessionId: string;
+  lastCall?: { callId: string; modelKey: string; effort: string; tier: number; sequence: number };
+  mutations: Map<string, MutationAuthor>;
+  pendingRepair?: {
+    failedSignature: string;
+    failedCallId: string;
+    failedAuthorKey: string;
+    failedSequence: number;
+    repairCallId?: string;
+    repairSequence?: number;
+  };
+  lastVerified?: { callId: string; signature: string };
+  cleanCandidate?: { callId: string; sequence: number };
+  closed: boolean;
+}
+
+interface ClosedEpisode {
+  sessionId: string;
+  taskId: string;
+  generation: number;
+  lastCallId: string;
+  modelKey: string;
+  effort: string;
+  tier: number;
+}
+
+interface TaskVotes {
+  rating?: { callId: string; kind: "solved" | "failed" };
+  preference?: { callId: string; kind: "prefer" | "avoid" };
+  history: { category: "rating" | "preference"; callId: string; kind: ObservationSignalKind }[];
+}
+
+const DAY = 86_400_000;
+const effortOrder = ["off", "minimal", "low", "medium", "high", "xhigh", "max"] as const;
+const mutationTools = /^(?:write|edit|patch|apply_patch)$/;
+const checkTools = /^(?:test|check|verify)$/;
+const readTools = /^(?:read|grep|find|glob)$/;
+const nonCapability = /(?:\bpermission denied\b|\bnot permitted\b|\bunauthorized\b|\bforbidden\b|\b401\b|\b402\b|\b429\b|\brate limit\b|\bquota\b|\btimed? ?out\b|\btimeout\b|\bECONN(?:REFUSED|RESET)\b|\bENOTFOUND\b|\bnetwork\b|\babort(?:ed)?\b|\bcancel(?:ed|led)?\b|\bMCP\b|\bunavailable\b)/i;
+const skippedCheck = /\b(?:0 (?:tests?|checks?|assertions?)|no tests?(?: (?:ran|found|executed))?|\b\d+ skipped\b|\bskipped\b)/i;
+const disallowedFlag = (token: string) => token === "--help" || token === "--version" || token.startsWith("--list") ||
+  token === "--collect-only" || token === "--dry-run" || token.startsWith("--watch") ||
+  token === "--passWithNoTests" || token === "--no-run" || token.startsWith("--skip");
+
+function sha256(value: string): string {
+  return new Bun.CryptoHasher("sha256").update(value).digest("hex");
+}
+
+function pairKey(id: string, name: string): string { return `${id}\0${name}`; }
+
+function assistantPairs(message: AssistantMessage): { id: string; name: string }[] | undefined {
+  const calls = message.content.filter(block => block.type === "toolCall");
+  if (!calls.length) return [];
+  const pairs = calls.map(call => ({ id: call.id, name: call.name }));
+  if (pairs.some(pair => !pair.id || !pair.name) || new Set(pairs.map(pair => pair.id)).size !== pairs.length ||
+      new Set(pairs.map(pair => pairKey(pair.id, pair.name))).size !== pairs.length) return;
+  return pairs;
+}
+
+function pairsSignature(pairs: readonly { id: string; name: string }[]): string {
+  return JSON.stringify(pairs.map(pair => [pair.id, pair.name]));
+}
+
+function simpleCheckSignature(toolName: string, args: Record<string, unknown>): string | undefined {
+  if (checkTools.test(toolName)) return sha256(JSON.stringify([toolName, args]));
+  if (toolName !== "bash") return;
+  const command = args.command;
+  if (typeof command !== "string") return;
+  const trimmed = command.trim();
+  if (!trimmed || !/^[A-Za-z0-9._/=\- ]+$/.test(trimmed)) return;
+  const tokens = trimmed.split(/ +/);
+  if (tokens.some(disallowedFlag)) return;
+  let start = 0;
+  if (tokens[0] === "bun" && tokens[1] === "test") start = 2;
+  else if (tokens[0] === "bun" && tokens[1] === "run" && tokens[2] === "test") start = 3;
+  else if ((tokens[0] === "npm" || tokens[0] === "pnpm") && tokens[1] === "test") start = 2;
+  else if (tokens[0] === "pytest") start = 1;
+  else if (tokens[0] === "python" && tokens[1] === "-m" && tokens[2] === "pytest") start = 3;
+  else if (tokens[0] === "cargo" && tokens[1] === "test") start = 2;
+  else if (tokens[0] === "go" && tokens[1] === "test") start = 2;
+  else if (tokens[0] === "tsc" && tokens[1] === "--noEmit") start = 2;
+  else return;
+  if (tokens.length < start) return;
+  return sha256(JSON.stringify(["bash", tokens]));
+}
+
+function detailFlags(details: unknown): { incomplete: boolean; exitCode?: number; native: boolean } {
+  if (!details || typeof details !== "object" || Array.isArray(details)) return { incomplete: false, native: false };
+  const record = details as Record<string, unknown>;
+  const background = Array.isArray(record.backgroundJobs) && record.backgroundJobs.length > 0;
+  const incomplete = record.outputIncomplete === true || record.timedOut === true || background;
+  const exitCode = typeof record.exitCode === "number" && Number.isFinite(record.exitCode) ? record.exitCode : undefined;
+  return { incomplete, exitCode, native: true };
+}
+
+export class OutcomeTracker {
+  #host: OutcomeHost;
+  #authorsByMessage = new WeakMap<AssistantMessage, AuthorRecord>();
+  #authorsByPairs: AuthorRecord[] = [];
+  #descriptorsByMessage = new WeakMap<AssistantMessage, Map<string, ToolDescriptor>>();
+  #pendingDescriptors: ToolDescriptor[] = [];
+  #tasks = new Map<string, TaskTracking>();
+  #lastClosed: ClosedEpisode | undefined;
+  #preferences = new Map<string, { callId: string; kind: ObservationSignalKind }>();
+  #votes = new Map<string, TaskVotes>();
+
+  constructor(host: OutcomeHost) {
+    this.#host = host;
+  }
+
+  #signal(callId: string, kind: ObservationSignalKind, result: string, now = Date.now(),
+    extra: Partial<ObservationSignal> = {}): ObservationSignal {
+    return { callId, kind, result, day: Math.floor(now / DAY), at: now, ...extra };
+  }
+
+  #taskFor(taskId: string, generation: number, sessionId: string): TaskTracking {
+    let task = this.#tasks.get(taskId);
+    if (!task) {
+      task = { taskId, generation, sessionId, mutations: new Map(), closed: false };
+      this.#tasks.set(taskId, task);
+    }
+    return task;
+  }
+
+  #registerAuthor(info: DeliveredCall): void {
+    const pairs = assistantPairs(info.assistant);
+    if (!pairs?.length) return;
+    const record: AuthorRecord = {
+      sessionId: info.session.sessionId, taskId: info.taskId, callId: info.callId,
+      generation: info.generation, sequence: info.sequence, modelKey: info.modelKey,
+      effort: info.effort, tier: info.tier, pairs, pairSignature: pairsSignature(pairs),
+      assistant: info.assistant, consumed: false,
+    };
+    this.#authorsByMessage.set(info.assistant, record);
+    this.#authorsByPairs.push(record);
+    if (this.#authorsByPairs.length > 16) this.#authorsByPairs.shift();
+  }
+
+  deliver(info: DeliveredCall): void {
+    const now = Date.now();
+    const task = this.#taskFor(info.taskId, info.generation, info.session.sessionId);
+    task.closed = false;
+    if (info.assistant.stopReason === "length" &&
+        (info.assistant.usage.output > 0 || info.assistant.content.some(block => block.type !== "toolCall" &&
+          (block.type === "text" ? block.text.trim().length > 0 : block.type === "thinking" && block.thinking.trim().length > 0)))) {
+      info.sink.push(this.#signal(info.callId, "truncated", "length", now));
+    }
+    if (info.mainAttempts > 1) info.sink.push(this.#signal(info.callId, "retry", "attempt", now));
+    if (info.base && info.effective && (info.base.key !== info.effective.key || info.base.effort !== info.effective.effort)) {
+      info.sink.push(this.#signal(info.callId, "fallback", "switched", now));
+    }
+    const previous = task.lastCall;
+    if (previous) {
+      const previousEffort = effortOrder.indexOf(previous.effort as (typeof effortOrder)[number]);
+      const currentEffort = effortOrder.indexOf(info.effort as (typeof effortOrder)[number]);
+      const raisedEffort = previousEffort >= 0 && currentEffort >= 0 && currentEffort > previousEffort;
+      if (info.tier > previous.tier || raisedEffort) info.sink.push(this.#signal(info.callId, "escalation", "raised", now));
+      if (info.modelKey !== previous.modelKey || info.effort !== previous.effort) {
+        info.sink.push(this.#signal(info.callId, "switch", "changed", now));
+      }
+    }
+    task.lastCall = { callId: info.callId, modelKey: info.modelKey, effort: info.effort, tier: info.tier, sequence: info.sequence };
+    if (info.preference) {
+      const kind: ObservationSignalKind = info.preference === "speed" ? "preference_speed" : "preference_quality";
+      const existing = this.#preferences.get(info.taskId);
+      if (!existing || existing.kind !== kind) {
+        if (existing) this.#host.deleteSignals([{ callId: existing.callId, kind: existing.kind }]);
+        info.sink.push(this.#signal(info.callId, kind, info.preference, now, { preference: info.preference }));
+        this.#preferences.set(info.taskId, { callId: info.callId, kind });
+      }
+    }
+    this.#registerAuthor(info);
+  }
+
+  observeTool(session: AgentSession, ctx: AfterToolCallContext, override: AfterToolCallResult | void): void {
+    if (!this.#host.active(session)) return;
+    const toolName = ctx.toolCall.name;
+    const id = ctx.toolCall.id;
+    const isError = override?.isError ?? ctx.isError;
+    const content = (override?.content ?? ctx.result.content) as unknown as ToolResultMessage["content"];
+    const details = override?.details ?? ctx.result.details;
+    const text = content.filter(part => part.type === "text").map(part => part.text).join("\n");
+    const failure = toolFailure({ content, toolName });
+    const flags = detailFlags(details);
+    const pairs = assistantPairs(ctx.assistantMessage);
+    const descriptor: ToolDescriptor = {
+      assistant: ctx.assistantMessage, pairKey: pairKey(id, toolName),
+      pairSignature: pairs ? pairsSignature(pairs) : "", id, name: toolName, isError,
+      mutation: mutationTools.test(toolName) && !isError, used: false,
+    };
+    if (isError) {
+      const lowered = text.toLowerCase();
+      if (lowered.includes("auto skipped a repeated tool call")) descriptor.invocation = "loop";
+      else if (!readTools.test(toolName) && !nonCapability.test(text) && !toolName.startsWith("mcp") &&
+        failure === "invocation") descriptor.invocation = "invocation_error";
+    }
+    const signature = simpleCheckSignature(toolName, ctx.args);
+    if (signature) {
+      let outcome: CheckResult["outcome"] = "unknown";
+      if (toolName === "bash") {
+        if (!flags.incomplete && (flags.exitCode === undefined || flags.exitCode === 0) && !isError) {
+          outcome = flags.native && !skippedCheck.test(text) ? "pass" : "unknown";
+        } else if (!flags.incomplete && isError && !nonCapability.test(text) && failure === "verification") {
+          outcome = "fail";
+        }
+      } else if (!flags.incomplete) {
+        if (!isError) outcome = skippedCheck.test(text) ? "unknown" : "pass";
+        else if (!nonCapability.test(text) && failure === "verification") outcome = "fail";
+      }
+      descriptor.check = { signature, outcome };
+    }
+    let map = this.#descriptorsByMessage.get(ctx.assistantMessage);
+    if (!map) {
+      map = new Map();
+      this.#descriptorsByMessage.set(ctx.assistantMessage, map);
+    }
+    map.set(descriptor.pairKey, descriptor);
+    this.#pendingDescriptors.push(descriptor);
+    if (this.#pendingDescriptors.length > 64) this.#pendingDescriptors.shift();
+  }
+
+  #findAuthor(session: AgentSession, message: AssistantMessage, pairs: readonly { id: string; name: string }[]): AuthorRecord | undefined {
+    const direct = this.#authorsByMessage.get(message);
+    if (direct && !direct.consumed && direct.sessionId === session.sessionId) return direct;
+    const signature = pairsSignature(pairs);
+    const matches = this.#authorsByPairs.filter(record => !record.consumed &&
+      record.sessionId === session.sessionId && record.pairSignature === signature);
+    return matches.length === 1 ? matches[0] : undefined;
+  }
+
+  #findDescriptor(author: AuthorRecord, message: AssistantMessage, id: string, name: string): ToolDescriptor | undefined {
+    const direct = this.#descriptorsByMessage.get(message)?.get(pairKey(id, name));
+    if (direct && !direct.used) return direct;
+    const matches = this.#pendingDescriptors.filter(descriptor => !descriptor.used &&
+      descriptor.id === id && descriptor.name === name && descriptor.pairSignature === author.pairSignature);
+    return matches.length === 1 ? matches[0] : undefined;
+  }
+
+  turnEnd(session: AgentSession, event: TurnEndEvent): void {
+    if (event.message.role !== "assistant") return;
+    const message = event.message;
+    if (message.stopReason === "aborted" || message.stopReason === "error") return;
+    const pairs = assistantPairs(message);
+    if (!pairs?.length) return;
+    const author = this.#findAuthor(session, message, pairs);
+    if (!author) return;
+    author.consumed = true;
+    const active = this.#host.active(session);
+    if (!active || active.taskId !== author.taskId || active.generation !== author.generation) return;
+    const results = event.toolResults ?? [];
+    if (results.length !== pairs.length) return;
+    const resultsByKey = new Map<string, ToolResultMessage>();
+    for (const result of results) {
+      const key = pairKey(result.toolCallId, result.toolName);
+      if (resultsByKey.has(key)) return;
+      resultsByKey.set(key, result);
+    }
+    const batch: ToolDescriptor[] = [];
+    for (const pair of pairs) {
+      const result = resultsByKey.get(pairKey(pair.id, pair.name));
+      if (!result) return;
+      const descriptor = this.#findDescriptor(author, message, pair.id, pair.name);
+      if (!descriptor || descriptor.isError !== result.isError) return;
+      batch.push(descriptor);
+    }
+    for (const descriptor of batch) descriptor.used = true;
+    for (const descriptor of batch) this.#applyTool(session, author, descriptor);
+  }
+
+  #applyTool(session: AgentSession, author: AuthorRecord, descriptor: ToolDescriptor): void {
+    const active = this.#host.active(session);
+    if (!active || active.taskId !== author.taskId || active.generation !== author.generation) return;
+    const task = this.#taskFor(author.taskId, author.generation, author.sessionId);
+    const now = Date.now();
+    if (descriptor.invocation) {
+      this.#host.emit([this.#signal(author.callId, descriptor.invocation, "error", now, { author: author.callId })]);
+    }
+    if (descriptor.mutation) {
+      if (task.lastVerified) {
+        this.#host.deleteSignals([{ callId: task.lastVerified.callId, kind: "check_pass" }]);
+        task.lastVerified = undefined;
+      }
+      if (task.cleanCandidate) {
+        this.#host.deleteSignals([{ callId: task.cleanCandidate.callId, kind: "clean" }]);
+        task.cleanCandidate = undefined;
+      }
+      if (task.pendingRepair) {
+        task.pendingRepair.repairCallId = author.callId;
+        task.pendingRepair.repairSequence = author.sequence;
+      }
+      const key = `${author.modelKey}\0${author.effort}`;
+      task.mutations.set(key, { callId: author.callId, modelKey: author.modelKey, effort: author.effort,
+        tier: author.tier, sequence: author.sequence });
+      return;
+    }
+    if (!descriptor.check || descriptor.check.outcome === "unknown") return;
+    if (task.mutations.size !== 1) {
+      if (task.mutations.size > 1) {
+        task.mutations.clear();
+        task.pendingRepair = undefined;
+      }
+      return;
+    }
+    const mutation = [...task.mutations.values()][0]!;
+    task.mutations.clear();
+    if (descriptor.check.outcome === "pass") {
+      this.#host.emit([this.#signal(mutation.callId, "check_pass", "pass", now, { author: mutation.callId })]);
+      let repaired = false;
+      if (task.pendingRepair && task.pendingRepair.failedSignature === descriptor.check.signature &&
+          task.pendingRepair.repairCallId) {
+        const repairCallId = task.pendingRepair.repairCallId;
+        this.#host.emit([this.#signal(repairCallId, "repair", "repaired", now, {
+          ordinalStart: task.pendingRepair.failedSequence,
+          ordinalEnd: task.pendingRepair.repairSequence ?? mutation.sequence,
+          author: repairCallId,
+        })]);
+        repaired = true;
+        task.pendingRepair = undefined;
+      }
+      if (!repaired && !task.pendingRepair) {
+        task.cleanCandidate = { callId: mutation.callId, sequence: mutation.sequence };
+      } else {
+        task.cleanCandidate = undefined;
+      }
+      task.lastVerified = { callId: mutation.callId, signature: descriptor.check.signature };
+      return;
+    }
+    this.#host.emit([
+      this.#signal(mutation.callId, "check_fail", "fail", now, { author: mutation.callId }),
+      this.#signal(mutation.callId, "first_check_failed", "fail", now, { author: mutation.callId }),
+    ]);
+    task.cleanCandidate = undefined;
+    task.pendingRepair = {
+      failedSignature: descriptor.check.signature, failedCallId: mutation.callId,
+      failedAuthorKey: `${mutation.modelKey}\0${mutation.effort}`, failedSequence: mutation.sequence,
+    };
+  }
+
+  agentEnd(session: AgentSession): void {
+    const active = this.#host.active(session);
+    if (active) {
+      const task = this.#tasks.get(active.taskId);
+      if (task) {
+        if (task.cleanCandidate) {
+          const now = Date.now();
+          this.#host.emit([this.#signal(task.cleanCandidate.callId, "clean", "clean", now,
+            { author: task.cleanCandidate.callId })]);
+        }
+        task.closed = true;
+        if (task.lastCall) {
+          this.#lastClosed = {
+            sessionId: task.sessionId, taskId: task.taskId, generation: task.generation,
+            lastCallId: task.lastCall.callId, modelKey: task.lastCall.modelKey,
+            effort: task.lastCall.effort, tier: task.lastCall.tier,
+          };
+        }
+      }
+    }
+    this.#authorsByMessage = new WeakMap();
+    this.#authorsByPairs = [];
+    this.#descriptorsByMessage = new WeakMap();
+    this.#pendingDescriptors = [];
+  }
+
+  reopenTask(taskId: string): void {
+    const task = this.#tasks.get(taskId);
+    if (task) {
+      task.closed = false;
+      task.cleanCandidate = undefined;
+      task.lastVerified = undefined;
+      task.pendingRepair = undefined;
+      task.mutations.clear();
+    }
+    if (this.#lastClosed?.taskId === taskId) this.#lastClosed = undefined;
+    try {
+      this.#host.deleteTaskSignals(taskId, ["solved", "failed", "clean"]);
+      this.#host.setTaskRating("unknown");
+    } catch { /* Observation is optional. */ }
+    this.#votes.delete(taskId);
+  }
+
+  compact(): void {
+    this.#authorsByMessage = new WeakMap();
+    this.#authorsByPairs = [];
+    this.#descriptorsByMessage = new WeakMap();
+    this.#pendingDescriptors = [];
+  }
+
+  reset(): void {
+    this.#tasks.clear();
+    this.#lastClosed = undefined;
+    this.#preferences.clear();
+    this.#votes.clear();
+    this.compact();
+  }
+
+  lastClosed(): Readonly<ClosedEpisode> | undefined { return this.#lastClosed; }
+
+  feedback(action: FeedbackAction): string {
+    const closed = this.#lastClosed;
+    if (!closed) return "No current Auto task to rate.";
+    let votes = this.#votes.get(closed.taskId);
+    if (!votes) {
+      votes = { history: [] };
+      this.#votes.set(closed.taskId, votes);
+    }
+    if (action === "undo") {
+      const last = votes.history.pop();
+      if (!last) return "Nothing to undo.";
+      try { this.#host.deleteSignals([{ callId: last.callId, kind: last.kind }]); }
+      catch { return "Could not update local Auto feedback."; }
+      if (last.category === "rating") {
+        votes.rating = undefined;
+        this.#host.setTaskRating("unknown");
+      } else votes.preference = undefined;
+      return "Auto feedback undone.";
+    }
+    const now = Date.now();
+    if (action === "solved" || action === "failed") {
+      if (votes.rating) this.#host.deleteSignals([{ callId: votes.rating.callId, kind: votes.rating.kind }]);
+      const signal = this.#signal(closed.lastCallId, action, action, now, { rating: action, author: closed.lastCallId });
+      this.#host.emit([signal]);
+      this.#host.setTaskRating(action);
+      votes.rating = { callId: closed.lastCallId, kind: action };
+      votes.history.push({ category: "rating", callId: closed.lastCallId, kind: action });
+      return `Recorded task feedback: ${action}.`;
+    }
+    if (votes.preference) this.#host.deleteSignals([{ callId: votes.preference.callId, kind: votes.preference.kind }]);
+    this.#host.emit([this.#signal(closed.lastCallId, action, action, now, { author: closed.lastCallId })]);
+    votes.preference = { callId: closed.lastCallId, kind: action };
+    votes.history.push({ category: "preference", callId: closed.lastCallId, kind: action });
+    return `Recorded model preference: ${action}.`;
+  }
+}

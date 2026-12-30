@@ -1,0 +1,370 @@
+import { expect, test } from "bun:test";
+import { Database } from "bun:sqlite";
+import { mkdtempSync, rmSync } from "node:fs";
+import { join } from "node:path";
+import type { AfterToolCallContext } from "@oh-my-pi/pi-agent-core";
+import type { AssistantMessage, ToolResultMessage } from "@oh-my-pi/pi-ai";
+import type { AgentSession } from "@oh-my-pi/pi-coding-agent/session/agent-session";
+import { policySchema } from "../../src/core/policy";
+import { modelOrigin } from "../../src/host/catalog";
+import { OutcomeTracker, type DeliveredCall, type OutcomeHost } from "../../src/host/outcomes";
+import type { ObservationRating, ObservationSignal, ObservationSignalKind } from "../../src/runtime/observations";
+import { PolicyStore } from "../../src/runtime/policy-store";
+import { A, B } from "../fixtures/omp-contract";
+import { sdk } from "../fixtures/sdk-contract";
+
+const usage = { input: 5, output: 1, cacheRead: 0, cacheWrite: 0, totalTokens: 6,
+  cost: { input: 0, output: 0, cacheRead: 0, cacheWrite: 0, total: 0 } };
+
+function assistant(calls: { id: string; name: string; args?: Record<string, unknown> }[] = [],
+  stopReason: AssistantMessage["stopReason"] = "toolUse", text = ""): AssistantMessage {
+  return {
+    role: "assistant", provider: "replay", api: "openai-completions", model: "route-0", timestamp: 1,
+    stopReason, usage: { ...usage, output: text ? 1 : 0 },
+    content: [
+      ...calls.map(call => ({ type: "toolCall" as const, id: call.id, name: call.name, arguments: call.args ?? {} })),
+      ...(text ? [{ type: "text" as const, text }] : []),
+    ],
+  };
+}
+
+function result(id: string, name: string, isError: boolean, text: string, details: unknown = {}): ToolResultMessage {
+  return { role: "toolResult", toolCallId: id, toolName: name, isError, details, timestamp: 1,
+    content: [{ type: "text", text }] };
+}
+
+function toolContext(message: AssistantMessage, id: string, name: string, content: ToolResultMessage["content"],
+  isError: boolean, details: unknown = {}, args: Record<string, unknown> = {}): AfterToolCallContext {
+  return {
+    assistantMessage: message, toolCall: { type: "toolCall", id, name, arguments: args }, args,
+    result: { content, details }, isError, context: { messages: [], tools: [] },
+  } as unknown as AfterToolCallContext;
+}
+
+class FakeHost implements OutcomeHost {
+  signals: ObservationSignal[] = [];
+  rating: ObservationRating = "unknown";
+  activeTask: { taskId: string; generation: number } | undefined = { taskId: "task-1", generation: 1 };
+  active() { return this.activeTask; }
+  emit(signals: readonly ObservationSignal[]) { this.signals.push(...signals); }
+  deleteSignals(entries: readonly { callId: string; kind: ObservationSignalKind }[]) {
+    this.signals = this.signals.filter(signal => !entries.some(entry => entry.callId === signal.callId && entry.kind === signal.kind));
+  }
+  deleteTaskSignals(_taskId: string, kinds: readonly ObservationSignalKind[]) {
+    this.signals = this.signals.filter(signal => !kinds.includes(signal.kind));
+  }
+  setTaskRating(rating: ObservationRating) { this.rating = rating; }
+}
+
+const fakeSession = { sessionId: "session-1" } as unknown as AgentSession;
+
+function deliver(tracker: OutcomeTracker, message: AssistantMessage, callId: string, sequence: number,
+  extra: Partial<DeliveredCall> = {}) {
+  const sink: ObservationSignal[] = [];
+  tracker.deliver({
+    session: fakeSession, callId, taskId: "task-1", sequence, generation: 1,
+    modelKey: "replay/a", effort: "low", tier: 2, assistant: message, mainAttempts: 1, sink, ...extra,
+  });
+  return sink;
+}
+
+function observe(tracker: OutcomeTracker, message: AssistantMessage, id: string, name: string,
+  final: ToolResultMessage, args: Record<string, unknown> = {}) {
+  tracker.observeTool(fakeSession,
+    toolContext(message, id, name, final.content, final.isError, final.details, args), undefined);
+}
+
+function turnEnd(tracker: OutcomeTracker, message: AssistantMessage, results: ToolResultMessage[]) {
+  tracker.turnEnd(fakeSession, { message, toolResults: results });
+}
+
+function kinds(host: FakeHost) { return host.signals.map(signal => signal.kind); }
+
+test("tool evidence waits for a mutation, attributes repair to its author and never claims solved", () => {
+  const host = new FakeHost();
+  const tracker = new OutcomeTracker(host);
+  const checkBefore = assistant([{ id: "c0", name: "check" }]);
+  deliver(tracker, checkBefore, "call-0", 1);
+  observe(tracker, checkBefore, "c0", "check", result("c0", "check", true, "AssertionError: red before edit"));
+  turnEnd(tracker, checkBefore, [result("c0", "check", true, "AssertionError: red before edit")]);
+  expect(host.signals).toEqual([]);
+
+  const edit = assistant([{ id: "w1", name: "write", args: { path: "a.ts", content: "v1" } }]);
+  deliver(tracker, edit, "call-1", 2, { modelKey: "replay/a" });
+  observe(tracker, edit, "w1", "write", result("w1", "write", false, "written"));
+  turnEnd(tracker, edit, [result("w1", "write", false, "written")]);
+
+  const check = assistant([{ id: "c1", name: "check" }]);
+  deliver(tracker, check, "call-2", 3, { modelKey: "replay/b" });
+  observe(tracker, check, "c1", "check", result("c1", "check", true, "AssertionError: expected 2 got 1"));
+  turnEnd(tracker, check, [result("c1", "check", true, "AssertionError: expected 2 got 1")]);
+  expect(host.signals.filter(signal => signal.kind === "check_fail")).toEqual([
+    expect.objectContaining({ callId: "call-1", result: "fail" }),
+  ]);
+  expect(host.signals.filter(signal => signal.kind === "first_check_failed")).toEqual([
+    expect.objectContaining({ callId: "call-1" }),
+  ]);
+
+  const repair = assistant([{ id: "w2", name: "write", args: { path: "a.ts", content: "v2" } }]);
+  deliver(tracker, repair, "call-3", 4, { modelKey: "replay/a" });
+  observe(tracker, repair, "w2", "write", result("w2", "write", false, "written"));
+  turnEnd(tracker, repair, [result("w2", "write", false, "written")]);
+
+  const green = assistant([{ id: "c2", name: "check" }]);
+  deliver(tracker, green, "call-4", 5, { modelKey: "replay/b" });
+  observe(tracker, green, "c2", "check", result("c2", "check", false, "All checks passed"));
+  turnEnd(tracker, green, [result("c2", "check", false, "All checks passed")]);
+  expect(host.signals.filter(signal => signal.kind === "repair")).toEqual([
+    expect.objectContaining({ callId: "call-3", result: "repaired", ordinalStart: 2, ordinalEnd: 4 }),
+  ]);
+  expect(host.signals.filter(signal => signal.kind === "check_pass")).toEqual([
+    expect.objectContaining({ callId: "call-3", result: "pass" }),
+  ]);
+  tracker.agentEnd(fakeSession);
+  expect(host.signals.some(signal => signal.kind === "solved")).toBe(false);
+  expect(host.signals.some(signal => signal.kind === "clean")).toBe(false);
+});
+
+test("parallel reverse arrivals, missing results and mixed writers abstain without capability labels", () => {
+  const host = new FakeHost();
+  const tracker = new OutcomeTracker(host);
+  const batch = assistant([{ id: "w1", name: "write" }, { id: "c1", name: "check" }]);
+  deliver(tracker, batch, "call-1", 1);
+  const write = result("w1", "write", false, "written");
+  const check = result("c1", "check", false, "passed");
+  observe(tracker, batch, "c1", "check", check);
+  observe(tracker, batch, "w1", "write", write);
+  turnEnd(tracker, batch, [write, check]);
+  expect(kinds(host)).toContain("check_pass");
+
+  host.signals = [];
+  const missing = assistant([{ id: "w2", name: "write" }]);
+  deliver(tracker, missing, "call-2", 2);
+  observe(tracker, missing, "w2", "write", result("w2", "write", false, "written"));
+  turnEnd(tracker, missing, []);
+  expect(host.signals).toEqual([]);
+
+  const first = assistant([{ id: "w3", name: "write" }]);
+  deliver(tracker, first, "call-3", 3, { modelKey: "replay/a" });
+  observe(tracker, first, "w3", "write", result("w3", "write", false, "written"));
+  turnEnd(tracker, first, [result("w3", "write", false, "written")]);
+  const second = assistant([{ id: "w4", name: "write" }]);
+  deliver(tracker, second, "call-4", 4, { modelKey: "replay/b" });
+  observe(tracker, second, "w4", "write", result("w4", "write", false, "written"));
+  turnEnd(tracker, second, [result("w4", "write", false, "written")]);
+  const checkMixed = assistant([{ id: "c2", name: "check" }]);
+  deliver(tracker, checkMixed, "call-5", 5);
+  observe(tracker, checkMixed, "c2", "check", result("c2", "check", false, "passed"));
+  turnEnd(tracker, checkMixed, [result("c2", "check", false, "passed")]);
+  expect(host.signals).toEqual([]);
+
+  tracker.reset();
+  const afterReset = assistant([{ id: "c3", name: "check" }]);
+  deliver(tracker, afterReset, "call-6", 6);
+  observe(tracker, afterReset, "c3", "check", result("c3", "check", false, "passed"));
+  turnEnd(tracker, afterReset, [result("c3", "check", false, "passed")]);
+  expect(host.signals).toEqual([]);
+});
+
+test("bash checks accept only simple complete test commands and exclude environment or partial output", () => {
+  const host = new FakeHost();
+  const tracker = new OutcomeTracker(host);
+  const run = (command: string, final: ToolResultMessage) => {
+    host.signals = [];
+    const message = assistant([{ id: `w-${command}`, name: "write" }, { id: `b-${command}`, name: "bash" }]);
+    deliver(tracker, message, `call-${command}`, 1);
+    const write = result(`w-${command}`, "write", false, "written");
+    const bash = { ...final, toolCallId: `b-${command}`, toolName: "bash" };
+    observe(tracker, message, `w-${command}`, "write", write);
+    observe(tracker, message, `b-${command}`, "bash", bash, { command });
+    turnEnd(tracker, message, [write, bash]);
+    return host.signals.map(signal => `${signal.kind}:${signal.result}`);
+  };
+  expect(run("bun test", result("x", "bash", false, "5 passed", { wallTimeNoticeEmitted: false }))).toContain("check_pass:pass");
+  expect(run("tsc --noEmit", result("x", "bash", true, "src/a.ts(1,2): error TS2322: bad", { exitCode: 1 })))
+    .toContain("check_fail:fail");
+  for (const command of ["echo PASS", "bun test && echo ok", "bun test --skip foo", "bun test --help",
+    "bun test --watch", "bun test --passWithNoTests", "python3 -m pytest", "bash -c 'bun test'"]) {
+    expect(run(command, result("x", "bash", false, "PASS", { wallTimeNoticeEmitted: false }))).toEqual([]);
+  }
+  expect(run("bun test", result("x", "bash", false, "PASS", { outputIncomplete: true }))).toEqual([]);
+  expect(run("bun test", result("x", "bash", false, "0 tests ran", { wallTimeNoticeEmitted: false }))).toEqual([]);
+  expect(run("bun test", result("x", "bash", true, "spawn bun ENOENT", { exitCode: 127 }))).toEqual([]);
+  expect(run("bun test", result("x", "bash", true, "AssertionError: expected 1", { exitCode: 1 })))
+    .toContain("check_fail:fail");
+});
+
+test("invocation errors, loops, truncation, retry and preference signals stay distinct", () => {
+  const host = new FakeHost();
+  const tracker = new OutcomeTracker(host);
+  const invalid = assistant([{ id: "i1", name: "check" }]);
+  deliver(tracker, invalid, "call-1", 1);
+  observe(tracker, invalid, "i1", "check", result("i1", "check", true, 'Validation failed for tool "check": missing path'));
+  turnEnd(tracker, invalid, [result("i1", "check", true, 'Validation failed for tool "check": missing path')]);
+  expect(host.signals.map(signal => signal.kind)).toEqual(["invocation_error"]);
+
+  host.signals = [];
+  const loop = assistant([{ id: "l1", name: "check" }]);
+  deliver(tracker, loop, "call-2", 2);
+  observe(tracker, loop, "l1", "check", result("l1", "check", true, "Auto skipped a repeated tool call."));
+  turnEnd(tracker, loop, [result("l1", "check", true, "Auto skipped a repeated tool call.")]);
+  expect(host.signals.map(signal => signal.kind)).toEqual(["loop"]);
+
+  host.signals = [];
+  const sink = deliver(tracker, assistant([], "length", "partial file"), "call-3", 3,
+    { mainAttempts: 2, modelKey: "replay/b", effort: "high", tier: 3,
+      base: { key: "replay/a", effort: "low", tier: 2 },
+      effective: { key: "replay/b", effort: "high", tier: 3 }, preference: "speed" });
+  expect(sink.map(signal => signal.kind).sort()).toEqual(["escalation", "fallback", "preference_speed", "retry", "switch", "truncated"]);
+  expect(sink.find(signal => signal.kind === "preference_speed")).toMatchObject({ preference: "speed" });
+  host.emit(sink);
+  const later = deliver(tracker, assistant([], "stop", "ok"), "call-4", 4, { preference: "quality" });
+  expect(later.map(signal => signal.kind)).toContain("preference_quality");
+  expect(host.signals.some(signal => signal.kind === "preference_speed")).toBe(false);
+  expect(host.signals.some(signal => signal.kind === "solved")).toBe(false);
+});
+
+test("feedback replaces votes, undo removes only the last rating and keeps objective signals", () => {
+  const host = new FakeHost();
+  const tracker = new OutcomeTracker(host);
+  const message = assistant([], "stop", "done");
+  deliver(tracker, message, "call-1", 1);
+  const objective = host.signals.length;
+  tracker.agentEnd(fakeSession);
+  expect(tracker.feedback("solved")).toBe("Recorded task feedback: solved.");
+  expect(host.rating).toBe("solved");
+  expect(host.signals.filter(signal => signal.kind === "solved")).toHaveLength(1);
+  expect(tracker.feedback("failed")).toBe("Recorded task feedback: failed.");
+  expect(host.signals.filter(signal => signal.kind === "solved")).toEqual([]);
+  expect(host.signals.filter(signal => signal.kind === "failed")).toHaveLength(1);
+  expect(host.rating).toBe("failed");
+  expect(tracker.feedback("undo")).toBe("Auto feedback undone.");
+  expect(host.signals.filter(signal => signal.kind === "failed")).toEqual([]);
+  expect(host.rating).toBe("unknown");
+  expect(host.signals.slice(0, objective)).toEqual([]);
+  expect(tracker.feedback("prefer")).toBe("Recorded model preference: prefer.");
+  expect(host.signals.filter(signal => signal.kind === "prefer")).toHaveLength(1);
+  expect(tracker.feedback("avoid")).toBe("Recorded model preference: avoid.");
+  expect(host.signals.filter(signal => signal.kind === "prefer")).toEqual([]);
+  expect(host.signals.filter(signal => signal.kind === "avoid")).toHaveLength(1);
+  expect(tracker.feedback("undo")).toBe("Auto feedback undone.");
+  expect(host.signals.filter(signal => signal.kind === "avoid")).toEqual([]);
+});
+
+function saveOutcomePolicy(agentDir: string) {
+  const store = new PolicyStore(agentDir);
+  const provider = (id: string) => ({
+    enabled: true, billing: "subscription" as const, coverage: "capped-plan" as const, hardCapConfirmed: true,
+    originHash: modelOrigin(`https://${id}.invalid`)!.originHash,
+  });
+  store.save(store.read(), policySchema.parse({ version: 1, routing: { switchMargin: .01, holdCalls: 0 },
+    providers: { [A]: provider(A), [B]: provider(B) },
+    models: { [`${A}/shared`]: { enabled: true, tier: 3, speed: .95 }, [`${B}/shared`]: { enabled: true, tier: 4, speed: .1 } },
+  }));
+}
+
+function historyRows<T>(agentDir: string, sql: string): T[] {
+  const db = new Database(join(agentDir, "omp-auto-model", "history.sqlite"));
+  try { return db.query<T, []>(sql).all(); } finally { db.close(); }
+}
+
+test("sdk repair scenario records check signals for the author and no solved label", async () => {
+  const agentDir = mkdtempSync(join(process.env.HOME!, "outcomes-repair-"));
+  try {
+    const result = await sdk("outcome-repair", {
+      launcher: true, productRouter: true, persist: true, agentDir, model: `${A}/shared`, prompt: "Implement validation",
+      async beforePrompt(session) { saveOutcomePolicy(agentDir); await session.prompt("/auto on"); },
+      async afterPrompt(session) { await session.waitForIdle(); },
+    });
+    expect(result.hostErrors).toEqual([]);
+    const sends = result.trace.filter(entry => entry.event === "send");
+    expect(sends.map(entry => entry.provider)).toEqual([A, A, A, A, A]);
+    const signals = historyRows<{ kind: string; result: string; ordinal_start: number | null; ordinal_end: number | null }>(agentDir,
+      "SELECT kind, result, ordinal_start, ordinal_end FROM signals ORDER BY kind");
+    for (const kind of ["check_fail", "check_pass", "first_check_failed", "repair"]) {
+      expect(signals.filter(signal => signal.kind === kind)).toHaveLength(1);
+    }
+    expect(signals.find(signal => signal.kind === "repair")).toMatchObject({ result: "repaired",
+      ordinal_start: expect.any(Number), ordinal_end: expect.any(Number) });
+    expect(signals.some(signal => signal.kind === "solved" || signal.kind === "clean")).toBe(false);
+    const task = historyRows<{ status: string; rating: string; observation_complete: number }>(agentDir,
+      "SELECT status, rating, observation_complete FROM tasks");
+    expect(task).toEqual([{ status: "ended", rating: "unknown", observation_complete: 1 }]);
+    const calls = historyRows<{ count: number }>(agentDir, "SELECT COUNT(*) AS count FROM calls");
+    expect(calls[0]!.count).toBe(5);
+  } finally { rmSync(agentDir, { recursive: true, force: true }); }
+}, 20_000);
+
+test("sdk clean verification and provider truncation never fabricate solved", async () => {
+  const agentDir = mkdtempSync(join(process.env.HOME!, "outcomes-clean-"));
+  try {
+    await sdk("outcome-clean", {
+      launcher: true, productRouter: true, persist: true, agentDir, model: `${A}/shared`, prompt: "Implement validation",
+      async beforePrompt(session) { saveOutcomePolicy(agentDir); await session.prompt("/auto on"); },
+      async afterPrompt(session) { await session.waitForIdle(); },
+    });
+    const cleanSignals = historyRows<{ kind: string }>(agentDir, "SELECT kind FROM signals ORDER BY kind");
+    expect(cleanSignals.map(signal => signal.kind)).toEqual(["check_pass", "clean"]);
+    expect(cleanSignals.some(signal => signal.kind === "solved")).toBe(false);
+
+    const truncatedDir = mkdtempSync(join(process.env.HOME!, "outcomes-trunc-"));
+    try {
+      await sdk("truncated", {
+        launcher: true, productRouter: true, persist: true, agentDir: truncatedDir, model: `${A}/shared`, prompt: "Fix a typo",
+        async beforePrompt(session) { saveOutcomePolicy(truncatedDir); await session.prompt("/auto on"); },
+        async afterPrompt(session) { await session.waitForIdle(); },
+      });
+      const truncated = historyRows<{ kind: string }>(truncatedDir, "SELECT kind FROM signals ORDER BY kind");
+      expect(truncated.map(signal => signal.kind)).toContain("truncated");
+      expect(truncated.some(signal => signal.kind === "solved")).toBe(false);
+    } finally { rmSync(truncatedDir, { recursive: true, force: true }); }
+  } finally { rmSync(agentDir, { recursive: true, force: true }); }
+}, 20_000);
+
+test("sdk feedback and automatic preferences persist replaceable votes without duplicating the denominator", async () => {
+  const agentDir = mkdtempSync(join(process.env.HOME!, "outcomes-feedback-"));
+  try {
+    const result = await sdk("plain", {
+      launcher: true, productRouter: true, persist: true, agentDir, model: `${A}/shared`,
+      prompt: "Fix a typo. Prioritize speed.",
+      async beforePrompt(session) { saveOutcomePolicy(agentDir); await session.prompt("/auto on"); },
+      async afterPrompt(session) {
+        await session.prompt("/auto feedback solved");
+        await session.prompt("/auto feedback failed");
+        await session.prompt("/auto feedback undo");
+        await session.prompt("/auto feedback prefer");
+        await session.prompt("/auto feedback avoid");
+        await session.prompt("/auto feedback undo");
+        await session.prompt("/auto status");
+      },
+    });
+    expect(result.hostErrors).toEqual([]);
+    const notifications = result.notifications.join("\n");
+    expect(notifications).toContain("Recorded task feedback: solved.");
+    expect(notifications).toContain("Recorded task feedback: failed.");
+    expect(notifications).toContain("Auto feedback undone.");
+    expect(notifications).toContain("Recorded model preference: prefer.");
+    expect(notifications).toContain("Recorded model preference: avoid.");
+    const signals = historyRows<{ kind: string; preference: string | null }>(agentDir,
+      "SELECT kind, preference FROM signals ORDER BY kind");
+    expect(signals).toEqual([{ kind: "preference_speed", preference: "speed" }]);
+    const task = historyRows<{ rating: string; preference: string | null }>(agentDir,
+      "SELECT rating, preference FROM tasks");
+    expect(task).toEqual([{ rating: "unknown", preference: "speed" }]);
+  } finally { rmSync(agentDir, { recursive: true, force: true }); }
+}, 20_000);
+
+test("sdk fallback records retry, fallback, escalation and switch separately", async () => {
+  const agentDir = mkdtempSync(join(process.env.HOME!, "outcomes-fallback-"));
+  try {
+    await sdk("quota", {
+      launcher: true, productRouter: true, persist: true, agentDir, model: `${A}/shared`, prompt: "Fix a typo",
+      async beforePrompt(session) { saveOutcomePolicy(agentDir); await session.prompt("/auto on"); },
+    });
+    const signals = historyRows<{ kind: string; call_id: string }>(agentDir,
+      "SELECT kind, call_id FROM signals ORDER BY kind");
+    const names = signals.map(signal => signal.kind);
+    for (const kind of ["retry", "fallback", "escalation", "switch"]) expect(names).toContain(kind);
+    expect(names).not.toContain("solved");
+  } finally { rmSync(agentDir, { recursive: true, force: true }); }
+}, 20_000);

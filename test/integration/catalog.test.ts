@@ -1,4 +1,9 @@
 import { expect, test } from "bun:test";
+import { mkdtempSync, rmSync } from "node:fs";
+import { join } from "node:path";
+import { build } from "../../bench/fixtures";
+import { ObservationStore } from "../../src/runtime/observations";
+import { computeStats } from "../../src/ui/stats";
 import { A, ALIAS, B } from "../fixtures/omp-contract";
 import { sdk } from "../fixtures/sdk-contract";
 
@@ -16,3 +21,32 @@ for (const [scope, allowed, expected] of [
     expect(trace.filter(e => e.event === "fixture-error")).toEqual([]);
   });
 }
+
+test("stats resolve currently authorized model names and mark retired destinations opaquely", () => {
+  const dir = mkdtempSync(join(process.env.HOME!, "catalog-stats-"));
+  try {
+    const store = new ObservationStore(dir);
+    const candidate = build(8).list[0]!;
+    const ids = store.identity(candidate);
+    const now = Date.now();
+    const taskId = crypto.randomUUID();
+    const callId = crypto.randomUUID();
+    expect(store.append({
+      task: { taskId, startedAt: now, lastActivityAt: now, rootKind: "edit", complexity: 1, status: "ended", rating: "unknown" },
+      calls: [{ callId, taskId, sequence: 1, phase: "intake", effectiveKind: "edit", floor: 1, profile: "auto",
+        pin: false, source: "local", totalMs: 1, base: { key: ids.model, effort: "low", tier: 2 },
+        effective: { key: ids.model, effort: "low", tier: 2 } }],
+      attempts: [{ callId, ordinal: 1, purpose: "main", providerId: ids.provider, modelId: ids.model,
+        effort: "low", billingClass: "subscription", transport: "done", stopReason: "stop", totalMs: 1, state: "included" }],
+    }, store.state().generation)).toBe(true);
+    store.close();
+    const current = computeStats(dir, "30d", id => id === ids.model ? "current/model" : `Former model ${id.slice(0, 8)}`,
+      id => id === ids.provider ? "current-provider" : `Former provider ${id.slice(0, 8)}`, now);
+    expect(current.models[0]!.label).toContain("current/model");
+    expect(current.providers[0]!.label).toContain("current-provider");
+    const retired = computeStats(dir, "30d", undefined, undefined, now);
+    expect(retired.models[0]!.label).toContain("Former model");
+    expect(retired.providers[0]!.label).toContain("Former provider");
+    expect(JSON.stringify(retired)).not.toContain(candidate.key);
+  } finally { rmSync(dir, { recursive: true, force: true }); }
+});

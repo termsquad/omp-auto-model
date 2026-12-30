@@ -22,17 +22,22 @@ export function installRouting(pi: ExtensionAPI, router: InferenceRouter) {
   };
   // The host may restore or resolve the alias before it emits session_start.
   try { publish(router.store.read().policy.aliasHint); } catch { /* The configuration command reports invalid policy. */ }
-  pi.on("session_start", (_event, ctx) => { if (ctx.agent.kind === "main") router.setStatusSink(text => ctx.ui.setStatus(AUTO_PROVIDER, text)); });
+  pi.on("session_start", (_event, ctx) => {
+    if (ctx.agent.kind !== "main") return;
+    router.setStatusSink(text => ctx.ui.setStatus(AUTO_PROVIDER, text));
+    router.setHistoryNotice(ctx.hasUI ? text => ctx.ui.notify(text, "info") : undefined);
+  });
   pi.on("session_switch", (_event, ctx) => {
     if (ctx.agent.kind !== "main") return;
     router.resetIntent();
     router.setStatusSink(text => ctx.ui.setStatus(AUTO_PROVIDER, text));
+    router.setHistoryNotice(ctx.hasUI ? text => ctx.ui.notify(text, "info") : undefined);
   });
   pi.on("cache_warming_decision", (_event, ctx) => {
     if (ctx.agent.kind === "main" && isAuto(ctx.model)) return { action: "stop" };
   });
   pi.on("session_compact", (_event, ctx) => {
-    if (ctx.agent.kind === "main" && isAuto(ctx.model)) router.invalidateContext();
+    if (ctx.agent.kind === "main" && isAuto(ctx.model)) router.compact();
   });
   pi.on("before_subagent_spawn", (event, ctx) => {
     if (ctx.agent.kind !== "main" || !isAuto(ctx.model)) return;

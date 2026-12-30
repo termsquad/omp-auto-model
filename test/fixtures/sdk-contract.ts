@@ -51,6 +51,7 @@ export async function sdk(scenario: string, opts: {
   providerSessionId?: string;
   prompt?: string;
   launcher?: boolean;
+  agentDir?: string;
   taskDepth?: number;
   spotlight?: boolean;
   autoThinking?: boolean;
@@ -113,7 +114,7 @@ export async function sdk(scenario: string, opts: {
     ));
     const create = opts.launcher ? createLauncherSession : createAgentSession;
     ({ session } = await create({
-      cwd: dir, agentDir: dir, authStorage, modelRegistry: registry, settings, sessionManager, taskDepth: opts.taskDepth,
+      cwd: dir, agentDir: opts.agentDir ?? dir, authStorage, modelRegistry: registry, settings, sessionManager, taskDepth: opts.taskDepth,
       agentId: sessionManager.getSessionId(), eventBus, preloadedExtensions,
       extensions: scenario === "handoff-input" ? [(pi: ExtensionAPI) => interceptPrewalk(pi, dir)] : [],
       suppressAutoPrewalk: scenario === "handoff-input",
@@ -122,6 +123,7 @@ export async function sdk(scenario: string, opts: {
       enableMCP: opts.allowedMcp ?? false, enableLsp: false, skipPythonPreflight: true, providerSessionId: opts.providerSessionId,
       ...(mcpResult ? { mcpManager: mcp, mcpTools: mcpResult.tools, toolNames: mcpResult.tools.map(tool => tool.name), autoApprove: true } : {}),
       ...(handoff ? { toolNames: ["write", "todo"], autoApprove: true } : {}),
+      ...(scenario.startsWith("outcome-") ? { toolNames: ["write", "check"], autoApprove: true } : {}),
     }));
     await initializeExtensions(session, {
       reportSendError: error => { throw error; }, reportRuntimeError: error => { hostErrors.push(String(error)); },

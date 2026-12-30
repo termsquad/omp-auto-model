@@ -6,6 +6,45 @@ import { modelOrigin } from "../../src/host/catalog";
 import { policySchema } from "../../src/core/policy";
 import { PolicyStore } from "../../src/runtime/policy-store";
 
+function removeFixtureDirectory(dir: string): void {
+  for (let attempt = 0; attempt < 20; attempt++) {
+    try {
+      rmSync(dir, { recursive: true, force: true, maxRetries: 5, retryDelay: 25 });
+      return;
+    } catch (error) {
+      const code = error instanceof Error && "code" in error ? String(error.code) : "";
+      if (code !== "ENOTEMPTY" && code !== "EBUSY" && code !== "EPERM") throw error;
+      Bun.sleepSync(25);
+    }
+  }
+  rmSync(dir, { recursive: true, force: true });
+}
+
+export function inspectFixture(launcher?: string) {
+  const omp = process.env.OMP_CONTRACT_BINARY;
+  if (!omp) throw new Error("Set OMP_CONTRACT_BINARY to the published OMP 19.8.15 executable");
+  const dir = mkdtempSync(join(process.env.HOME!, "inspect-"));
+  const agentDir = join(dir, "agent");
+  const store = new PolicyStore(agentDir);
+  store.save(store.read(), policySchema.parse({
+    version: 1, aliasHint: { contextWindow: 1_000_000, maxTokens: 131_072 },
+    providers: Object.fromEntries([A, B].map(id => [id, {
+      enabled: true, billing: "subscription", coverage: "capped-plan", hardCapConfirmed: true,
+      originHash: modelOrigin(`https://${id}.invalid`)!.originHash,
+    }])),
+    models: { [`${A}/shared`]: { tier: 2, speed: .95, enabled: true }, [`${B}/shared`]: { tier: 3, speed: .1, enabled: true } },
+  }));
+  const executable = launcher ?? join(import.meta.dir, "../../src/cli.ts");
+  return {
+    dir, agentDir,
+    command: [executable, "--cwd", dir, "--no-extensions", "--no-prewalk", "--no-skills", "--thinking=low",
+      "--tools=contract_effect", "-e", join(import.meta.dir, "omp-contract.ts"), "--model", `${ALIAS}/auto`],
+    env: { HOME: dir, PI_CODING_AGENT_DIR: agentDir, PATH: process.env.PATH ?? "/usr/bin:/bin", TERM: "xterm-256color",
+      OMP_SKIP_SETUP: "1", OMP_CONTRACT_DIR: dir, OMP_CONTRACT_CASE: "quota", OMP_CONTRACT_PRODUCT: "1" },
+    cleanup: () => removeFixtureDirectory(dir),
+  };
+}
+
 export function cli(scenario: string, args: string[] = [], launcher?: string) {
   const omp = process.env.OMP_CONTRACT_BINARY;
   if (!omp) throw new Error("Set OMP_CONTRACT_BINARY to the published OMP 19.8.15 executable");
@@ -40,7 +79,7 @@ export function cli(scenario: string, args: string[] = [], launcher?: string) {
       throw new Error(`CLI produced no contract trace (exit ${result.exitCode}):\n${stdout}\n${stderr}`, { cause: error });
     }
   } finally {
-    rmSync(dir, { recursive: true, force: true });
+    removeFixtureDirectory(dir);
   }
 }
 
@@ -185,6 +224,6 @@ export async function cliHandoff(scenario: HandoffScenario, launcher = false) {
     throw new Error(`CLI RPC failed while ${stage}:\n${await stderr}\n${JSON.stringify({ responses, trace, files: readdirSync(dir) })}`, { cause: error });
   } finally {
     await reader.cancel().catch(() => undefined);
-    rmSync(dir, { recursive: true, force: true, maxRetries: 3, retryDelay: 25 });
+    removeFixtureDirectory(dir);
   }
 }

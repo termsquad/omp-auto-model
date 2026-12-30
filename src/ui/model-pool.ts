@@ -11,6 +11,11 @@ import { searchSelect } from "@oh-my-pi/pi-coding-agent/extensibility/extensions
 import { efforts, modelKeySchema, poolAllows, profiles, providerId, providerPolicySchema, type EffortChoice, type Policy } from "../core/policy";
 import { allowedModels, chatCandidate, deriveAliasLimits, modelKey, modelOrigin, permittedCandidates, type Candidate, type ModelOrigin } from "../host/catalog";
 import type { PolicySnapshot } from "../runtime/policy-store";
+import {
+  ObservationStore, OBSERVATION_MAX_ATTEMPTS, OBSERVATION_MAX_QUOTA, OBSERVATION_MAX_TASKS,
+  OBSERVATION_RETENTION_DAYS, OBSERVATION_WARNING, type ObservationMode,
+} from "../runtime/observations";
+import { showStats } from "./stats";
 import type { ShadowObserver } from "../host/shadow";
 import { AUTO_MODEL_ID, AUTO_PROVIDER, isAuto } from "../host/model";
 import type { InferenceRouter } from "../host/router";
@@ -312,6 +317,71 @@ export function installModelPool(pi: ExtensionAPI, router: InferenceRouter, shad
       ctx.ui.notify(router.explain(), "info");
       return;
     }
+    if (command === "learning") {
+      if (!ctx.isIdle() || ctx.hasPendingMessages()) {
+        ctx.ui.notify("Wait for the current turn and queued messages before changing learning.", "warning");
+        return;
+      }
+      if (operation !== undefined && operation !== "on" && operation !== "observe" && operation !== "off" &&
+          operation !== "clear" || (operation !== undefined && rest.length)) {
+        ctx.ui.notify("Use /omp-auto learning [on|observe|off|clear].", "warning");
+        return;
+      }
+      if (operation === "clear" && !ctx.hasUI) {
+        ctx.ui.notify("Deleting local history requires interactive confirmation.", "warning");
+        return;
+      }
+      if (operation === "clear") {
+        const confirmed = await ctx.ui.confirm("Delete local Auto history?",
+          "Deletes metrics and learned preferences, not budgets or OMP sessions.");
+        if (!confirmed) { ctx.ui.notify("Local Auto history was not deleted.", "info"); return; }
+      }
+      let observation: ObservationStore | undefined;
+      try {
+        observation = new ObservationStore(store.directory);
+        if (observation.unavailable) throw new Error("Local history is unavailable.");
+        if (operation === "clear") {
+          observation.clear();
+          ctx.ui.notify("Local Auto history deleted.", "info");
+          return;
+        }
+        if (operation === "on" || operation === "observe" || operation === "off") {
+          observation.setMode(operation as ObservationMode);
+          ctx.ui.notify(operation === "off" ? "Auto learning: off."
+            : operation === "observe" ? "Auto learning: observe · local only · ranking unchanged"
+              : "Auto learning: on · local only · ranking unchanged", "info");
+          return;
+        }
+        const state = observation.state();
+        ctx.ui.notify([`Auto learning: ${state.mode}`,
+          `Retention: ${OBSERVATION_RETENTION_DAYS} days · up to ${OBSERVATION_MAX_TASKS} tasks, ${OBSERVATION_MAX_ATTEMPTS} attempts, ${OBSERVATION_MAX_QUOTA} quota samples`,
+          "Local metadata only. No prompts saved. Actions: /omp-auto learning on · observe · off · clear"].join("\n"), "info");
+      } catch {
+        ctx.ui.notify(OBSERVATION_WARNING, "warning");
+      } finally { observation?.close(); }
+      return;
+    }
+    if (command === "feedback") {
+      const action = operation;
+      if (action !== "solved" && action !== "failed" && action !== "prefer" && action !== "avoid" && action !== "undo" || rest.length) {
+        ctx.ui.notify("Use /omp-auto feedback solved|failed|prefer|avoid|undo.", "warning");
+        return;
+      }
+      if (!ctx.isIdle() || ctx.hasPendingMessages() || !isAuto(ctx.model)) {
+        ctx.ui.notify("No current Auto task to rate.", "info");
+        return;
+      }
+      ctx.ui.notify(router.feedback(action), "info");
+      return;
+    }
+    if (command === "stats") {
+      if (rest.length || (operation !== undefined && operation !== "7d" && operation !== "30d" && operation !== "90d")) {
+        ctx.ui.notify("Use /omp-auto stats [7d|30d|90d].", "warning");
+        return;
+      }
+      await showStats(ctx, store.directory, operation);
+      return;
+    }
     if (command === "usage") {
       if (!operation) ctx.ui.notify(router.describeUsage(before.policy), "info");
       else if (operation !== "refresh" || rest.length) ctx.ui.notify("Use /auto usage or /auto usage refresh.", "warning");
@@ -321,7 +391,7 @@ export function installModelPool(pi: ExtensionAPI, router: InferenceRouter, shad
       return;
     }
     if (command === "help") {
-      ctx.ui.notify("/auto on · off · models · config · profile · effort · judge · shadow · status · explain · usage", "info");
+      ctx.ui.notify("/auto on · off · models · config · profile · effort · judge · shadow · learning · stats · feedback · status · explain · usage", "info");
       return;
     }
     if (command === "status") {
@@ -332,6 +402,7 @@ export function installModelPool(pi: ExtensionAPI, router: InferenceRouter, shad
         ? { contextWindow: ctx.model.contextWindow, maxTokens: ctx.model.maxTokens } : undefined;
       const pending = active && (active.contextWindow !== aliasHint?.contextWindow || active.maxTokens !== aliasHint?.maxTokens);
       ctx.ui.notify([`${mode} · ${profile} · Selected in pool: ${selected}`, `Judge: ${classifier.approvedModel ?? "Local"}`,
+        router.learningStatus(isAuto(ctx.model)),
         active ? `Active limits: ${renderLimits(active)}` : `Pool limits: ${renderLimits(aliasHint)}`,
         ...(pending ? [`Pending: ${renderLimits(aliasHint)}. Run /auto config reload.`] : []),
         active ? router.describeSelection() : `Current model: ${ctx.model ? modelKey(ctx.model) : "None"}`,

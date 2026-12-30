@@ -81,6 +81,7 @@ export class QuotaCache {
 
   async update(session: AgentSession, candidates: readonly Candidate[], options: {
     refresh?: boolean; signal?: AbortSignal; stillAllowed: () => boolean;
+    onSnapshot?: (candidate: Candidate, windows: readonly QuotaWindow[]) => void;
   }): Promise<{ supported: number; updated: number }> {
     const result = { supported: 0, updated: 0 };
     if (cfgOffline.get(session.settings)) return result;
@@ -102,8 +103,8 @@ export class QuotaCache {
     signal.addEventListener("abort", cancel, { once: true });
     try {
       for (let index = 0; index < due.length && !signal.aborted && options.stillAllowed(); index += 3) {
-        await Promise.all(due.slice(index, index + 3).map(async ([key, { model }]) => {
-          const { provider, baseUrl } = model;
+        await Promise.all(due.slice(index, index + 3).map(async ([key, candidate]) => {
+          const { provider, baseUrl } = candidate.model;
           let reports: UsageReport[] | null = null;
           try {
             reports = await Promise.race([ended.promise, (async () => {
@@ -113,9 +114,14 @@ export class QuotaCache {
             })()]);
           } catch { /* Missing quota is not evidence that a plan is unlimited. */ }
           if (!options.stillAllowed()) return;
-          const windows = reports === null ? this.#reports.get(key)?.windows ?? empty : normalizeQuota(reports, Date.now());
+          if (reports === null) {
+            this.#reports.set(key, { at: now, windows: this.#reports.get(key)?.windows ?? empty });
+            return;
+          }
+          const windows = normalizeQuota(reports, Date.now());
           this.#reports.set(key, { at: now, windows });
-          if (reports !== null) result.updated++;
+          result.updated++;
+          try { options.onSnapshot?.(candidate, windows); } catch { /* Observation is optional. */ }
         }));
       }
     } finally { signal.removeEventListener("abort", cancel); }

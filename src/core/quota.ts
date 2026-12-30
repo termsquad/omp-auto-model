@@ -1,6 +1,5 @@
 import type { UsageAmount, UsageReport, UsageScope } from "@oh-my-pi/pi-ai/usage";
 
-const DAY = 86_400_000;
 export interface QuotaWindow {
   scope: UsageScope;
   fetchedAt: number;
@@ -8,6 +7,10 @@ export interface QuotaWindow {
   resetsAt?: number;
   durationMs?: number;
   exhausted: boolean;
+  unit?: UsageAmount["unit"];
+  resetKind?: "incremental" | "unspecified";
+  used?: number;
+  limit?: number;
 }
 export interface QuotaDecision {
   mode: "confirmed" | "stale" | "unknown" | "exhausted";
@@ -22,7 +25,7 @@ export interface QuotaDecision {
 const fraction = (value: number | undefined): value is number =>
   typeof value === "number" && Number.isFinite(value) && value >= 0 && value <= 1;
 
-function remainingOf(amount: UsageAmount): number | undefined {
+function amountOf(amount: UsageAmount): { remaining?: number; used?: number; limit?: number } | undefined {
   const { remainingFraction, usedFraction, limit, remaining, used } = amount;
   if ((remainingFraction !== undefined && !fraction(remainingFraction)) || (usedFraction !== undefined && !fraction(usedFraction))) return;
   if (limit !== undefined && (!Number.isFinite(limit) || limit <= 0)) return;
@@ -36,7 +39,8 @@ function remainingOf(amount: UsageAmount): number | undefined {
     if (value !== undefined && Math.abs(value - candidate) > 0.02) return;
     value = value === undefined ? candidate : Math.min(value, candidate);
   }
-  return value;
+  return { ...(value !== undefined ? { remaining: value } : {}),
+    ...(used !== undefined ? { used } : {}), ...(limit !== undefined ? { limit } : {}) };
 }
 
 export function normalizeQuota(reports: readonly UsageReport[], now: number): QuotaWindow[] {
@@ -50,10 +54,13 @@ export function normalizeQuota(reports: readonly UsageReport[], now: number): Qu
       const { resetsAt, durationMs } = limit.window ?? {};
       const validWindow = (durationMs === undefined || (Number.isFinite(durationMs) && durationMs > 0)) &&
         (resetsAt === undefined || (Number.isFinite(resetsAt) && resetsAt >= 0));
-      const measured = limit.status === "exhausted" ? 0 : limit.amount && remainingOf(limit.amount);
+      const measured = limit.status === "exhausted" ? { remaining: 0 } : limit.amount ? amountOf(limit.amount) : undefined;
       // Keep unverifiable windows in scope. An undated sample cannot
       // supersede a dated exhaustion or be superseded by a positive balance.
-      const remaining = dated && validWindow && (limit.status !== "unknown" || measured === 0) ? measured : undefined;
+      const reading = dated && validWindow && (limit.status !== "unknown" || measured?.remaining === 0) ? measured : undefined;
+      const remaining = reading?.remaining;
+      const resetKind: QuotaWindow["resetKind"] = typeof limit.window?.resetLabel === "string" && limit.window.resetLabel.trim().length > 0
+        ? "incremental" : "unspecified";
       const key = JSON.stringify([scope.provider, scope.orgId, scope.projectId,
         scope.accountId, scope.modelId, scope.tier, scope.sharedGroup,
         scope.windowId ?? limit.window?.id ?? durationMs ?? limit.id, limit.amount?.unit, dated]);
@@ -63,7 +70,11 @@ export function normalizeQuota(reports: readonly UsageReport[], now: number): Qu
       if (previous && (previous.fetchedAt > fetchedAt || (previous.fetchedAt === fetchedAt &&
           (remaining === undefined || previous.remaining! <= remaining)))) continue;
       readings.set(key, { scope, fetchedAt, remaining, exhausted: remaining === 0,
-        resetsAt: validWindow ? resetsAt : undefined, durationMs: validWindow ? durationMs : undefined });
+        resetsAt: validWindow ? resetsAt : undefined, durationMs: validWindow ? durationMs : undefined,
+        ...(typeof limit.amount?.unit === "string" ? { unit: limit.amount.unit } : {}),
+        resetKind: previous && previous.fetchedAt === fetchedAt && previous.resetKind === "incremental" ? "incremental" : resetKind,
+        ...(reading?.used !== undefined ? { used: reading.used } : {}),
+        ...(reading?.limit !== undefined ? { limit: reading.limit } : {}) });
     }
   }
   // Only a newer valid measurement of this same window can clear uncertainty.
@@ -100,8 +111,8 @@ export function quotaFor(windows: readonly QuotaWindow[], route: { provider: str
     if ((record.resetsAt !== undefined && record.resetsAt <= now) || now - record.fetchedAt > 300_000) { stale = true; continue; }
     const remaining = record.remaining;
     if (remaining === 0) return { mode: "exhausted", score: 0, admitted: false, remaining, resetsAt: record.resetsAt };
-    const duration = record.durationMs ?? (record.resetsAt === undefined ? undefined : 30 * DAY);
-    const fractionToReset = duration && record.resetsAt !== undefined ? Math.max(0.05, Math.min(1, (record.resetsAt - now) / duration)) : 1;
+    const fractionToReset = record.durationMs && record.resetsAt !== undefined
+      ? Math.max(0.05, Math.min(1, (record.resetsAt - now) / record.durationMs)) : 1;
     const pace = Math.max(0, (remaining - threshold) / (1 - threshold)) / fractionToReset;
     const admitted = !strict || remaining > threshold;
     const decision: QuotaDecision = { mode: "confirmed", score: pace / (1 + pace), admitted, remaining, resetsAt: record.resetsAt };

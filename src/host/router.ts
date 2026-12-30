@@ -1,0 +1,611 @@
+import { Effort, streamSimple, type AssistantMessage, type Context, type Model, type SimpleStreamOptions } from "@oh-my-pi/pi-ai";
+import { resolvedApiKeyBearer, type ApiKeyResolution, type ApiKeyResolver } from "@oh-my-pi/pi-ai/auth-retry";
+import { ProviderHttpError } from "@oh-my-pi/pi-ai/error/classes";
+import { isAccountScopedCapText, isBillingCapUsageLimit, parseRateLimitReason } from "@oh-my-pi/pi-ai/error/rate-limit";
+import { extractProviderRetryHint, getRetryAfterMsFromHeaders, getShouldRetryFromHeaders } from "@oh-my-pi/pi-ai/utils/retry-after";
+import { AssistantMessageEventStream } from "@oh-my-pi/pi-ai/utils/event-stream";
+import { normalizeMessagesForProvider } from "@oh-my-pi/pi-agent-core/agent-loop";
+import { Tokenizer } from "@oh-my-pi/pi-agent-core/tokenizer";
+import { cfgOffline } from "@oh-my-pi/pi-coding-agent/config/auxiliary-model-policy";
+import type { AgentSession } from "@oh-my-pi/pi-coding-agent/session/agent-session";
+import { cfgRetry } from "@oh-my-pi/pi-coding-agent/session/settings";
+import { createSettingsAwareStreamFn } from "@oh-my-pi/pi-coding-agent/session/settings-stream-fn";
+import { deriveCall, selectRoutes, type Route } from "../core/decision";
+import { RouteHistory } from "../core/history";
+import { observedCharge, rateBound, verifyMeteredRequest } from "../core/pricing";
+import { persistIntent, restoreIntent, type BranchIntent } from "./intent";
+import { explainRank } from "./diagnostics";
+import { efforts, type EffortChoice, type Policy } from "../core/policy";
+import { quotaFor } from "../core/quota";
+import { UsageLedger } from "../runtime/ledger";
+import { PolicyStore } from "../runtime/policy-store";
+import { allowedModels, modelKey, permittedCandidates, type Candidate } from "./catalog";
+import { AUTO_PROVIDER, isAuto } from "./model";
+import { NativeAdvisor } from "./judge";
+import { QuotaCache } from "./quota";
+
+const emptyUsage = { input: 0, output: 0, cacheRead: 0, cacheWrite: 0, totalTokens: 0,
+  cost: { input: 0, output: 0, cacheRead: 0, cacheWrite: 0, total: 0 } };
+const toEffort: Record<Exclude<EffortChoice, "off">, Effort> = {
+  minimal: Effort.Minimal, low: Effort.Low, medium: Effort.Medium, high: Effort.High, xhigh: Effort.XHigh, max: Effort.Max,
+};
+
+function isEffort(level: string): level is EffortChoice { return efforts.some(effort => effort === level); }
+function idOf(credential: ApiKeyResolution): number | undefined { return typeof credential === "object" ? credential.credentialId : undefined; }
+
+function prefixDigest(context: Context, length: number) {
+  const hash = new Bun.CryptoHasher("sha256");
+  hash.update(JSON.stringify([context.systemPrompt, context.tools, context.inactiveTools, context.supersededTools]));
+  for (let i = 0; i < length; i++) hash.update(JSON.stringify(context.messages[i]));
+  return hash.digest("hex");
+}
+const quotaBlock = "Auto could not verify enough quota for the selected account. Open /auto usage or choose a physical model.";
+type CredentialRetry = { kind: "refresh" | "sibling"; credentialId: number; resolve: () => Promise<ApiKeyResolution> };
+type AttemptError = {
+  kind: "error"; message: AssistantMessage; committed: boolean; credentialRetry?: CredentialRetry;
+  retryAfter?: number; shouldRetry?: boolean;
+};
+
+export class InferenceRouter {
+  readonly store: PolicyStore;
+  #session: AgentSession | undefined;
+  #assertDispatchModel: ((model: Model) => void) | undefined;
+  #ledger: UsageLedger | undefined;
+  #dispatch: ReturnType<typeof createSettingsAwareStreamFn> | undefined;
+  #tokenizers = new WeakMap<Model, Tokenizer>();
+  #quota = new QuotaCache();
+  #refreshing = false;
+  #advisor = new NativeAdvisor();
+  #cooldowns = new Map<string, number>();
+  #intent: BranchIntent | undefined;
+  #busy = false;
+  #status: ((text: string | undefined) => void) | undefined;
+  #decision: string | undefined;
+  #physical: string | undefined;
+  #history = new RouteHistory();
+  #heat: { digest: string; length: number; expires: number; credential: number; origin: string; provider: string } | undefined;
+
+  constructor(agentDir: string, assertDispatchModel?: (model: Model) => void) {
+    this.store = new PolicyStore(agentDir);
+    this.#assertDispatchModel = assertDispatchModel;
+  }
+  attach(session: AgentSession): void {
+    this.#session = session;
+    this.#dispatch = createSettingsAwareStreamFn(session.settings, streamSimple, { disableServerSideFallback: true });
+    const unsubscribe = session.subscribe(event => {
+      if (event.type === "model_changed" && !isAuto(session.model)) this.resetIntent();
+    });
+    session.addDisposer(() => { unsubscribe(); this.#ledger?.close(); this.#session = undefined; });
+  }
+  setStatusSink(sink: (text: string | undefined) => void): void { this.#status = sink; }
+  resetIntent(): void {
+    this.#intent = undefined;
+    this.#decision = this.#physical = this.#heat = undefined;
+    this.#history.clear();
+    this.#advisor = new NativeAdvisor();
+    this.#status?.(undefined);
+  }
+  explain(): string { return this.#decision ?? "No active Auto decision yet."; }
+  describeUsage(policy: Policy): string {
+    const lines = [this.#quota.describe(policy)];
+    for (const [provider, grant] of Object.entries(policy.providers)) {
+      if (!grant.enabled || (!grant.budget && !policy.classifier.approvedModel?.startsWith(`${provider}/`))) continue;
+      const ledger = this.#ledger ??= new UsageLedger(this.store.directory);
+      const period = grant.budget?.period ?? "day";
+      const totals = ledger.totals(provider, period);
+      const limit = grant.budget?.maxRequests;
+      const maximum = grant.budget?.maxUsd;
+      const spend = maximum === undefined ? "" : ` · Local USD limit $${maximum}, reserve $${grant.budget!.reserveUsd}` +
+        ` · Settled $${(totals.settled / 1e6).toFixed(6)}, reserved $${(totals.reserved / 1e6).toFixed(6)}, uncertain $${(totals.uncertain / 1e6).toFixed(6)}`;
+      const main = grant.budget ? `main ${totals.requests - totals.judgments} (${totals.recovery} recovery), ` : "";
+      lines.push(`${provider} · ${period} UTC · ${main}judge ${totals.judgments} · ${totals.unresolved} uncertain` +
+        (limit ? ` · ${totals.requests}/${limit} requests, ${grant.budget?.reserveRecoveryRequests ?? 0} held for recovery` : "") + spend);
+    }
+    return lines.join("\n");
+  }
+  describeSelection() {
+    return `Physical route: ${this.#physical ?? "None yet"} · Effort pin: ${this.#intent?.pin ?? "auto"}`;
+  }
+  invalidateContext() {
+    if (this.#intent) this.#intent.selected = undefined;
+    this.#heat = undefined;
+  }
+
+  async refreshUsage(): Promise<string> {
+    const session = this.#session;
+    if (!session) return "Quota is unavailable in this session.";
+    if (this.#busy || this.#refreshing) return "Wait for the current Auto operation before refreshing quota.";
+    this.#refreshing = true;
+    try {
+      const snapshot = this.store.read();
+      if (cfgOffline.get(session.settings)) return `OMP is offline. Showing cached quota.\n${this.describeUsage(snapshot.policy)}`;
+      const revision = session.settings.revision;
+      const stillAllowed = () => this.#session === session && !this.#busy && session.settings.revision === revision &&
+        this.store.read().revision === snapshot.revision;
+      const candidates = permittedCandidates(await allowedModels(session.modelRegistry, session.settings), snapshot.policy);
+      const refreshed = await this.#quota.update(session, candidates, { refresh: true, stillAllowed });
+      const heading = refreshed.updated ? "Quota refreshed." : refreshed.supported ? "No new quota reports. Showing cached quota." :
+        "No approved endpoint reports quota in this session.";
+      return `${heading}\n${this.describeUsage(this.store.read().policy)}`;
+    } finally { this.#refreshing = false; }
+  }
+
+  #branch(session: AgentSession) {
+    const manager = session.sessionManager;
+    const branch = manager.getBranch();
+    let intent = this.#intent;
+    const anchor = intent?.anchor;
+    if (!intent || intent.session !== session.sessionId || (anchor != null && !branch.some(entry => entry.id === anchor))) {
+      intent = restoreIntent(session.sessionId, branch);
+      this.#intent = intent;
+    }
+    intent.anchor = manager.getLeafId();
+    return { intent, branch };
+  }
+  setEffort(effort: EffortChoice | "auto"): void {
+    if (!this.#session) return;
+    const { intent, branch } = this.#branch(this.#session);
+    intent.pin = effort;
+    intent.levelEntry = branch.findLast(entry => entry.type === "thinking_level_change")?.id;
+    if (isAuto(this.#session.model)) persistIntent(this.#session.sessionManager, intent);
+  }
+  #tokenize(model: Model): Tokenizer {
+    let tokenizer = this.#tokenizers.get(model);
+    if (!tokenizer) { tokenizer = new Tokenizer(model); this.#tokenizers.set(model, tokenizer); }
+    return tokenizer;
+  }
+  #owns(session: AgentSession, options: SimpleStreamOptions): boolean {
+    return this.#session === session && session.agentKind === "main" && isAuto(session.model) && !options.signal?.aborted &&
+      session.sessionId === options.sessionId && options.cursorRole === "main" &&
+      (!options.parentSessionId || options.parentSessionId === options.sessionId);
+  }
+
+  stream(model: Model, context: Context, options: SimpleStreamOptions = {}): AssistantMessageEventStream {
+    const stream = new AssistantMessageEventStream();
+    const stop = (why: string, partial?: AssistantMessage) => {
+      if (this.#session && options.cursorRole === "main" && options.sessionId === this.#session.sessionId && isAuto(this.#session.model)) {
+        this.#decision = why;
+        this.#status?.("AUTO BLOCKED · /auto explain");
+      }
+      stream.push({ type: "error", reason: "aborted", error: {
+        ...(partial ?? { role: "assistant", model: model.id, provider: model.provider, api: model.api,
+          usage: emptyUsage, content: [], timestamp: Date.now() }), stopReason: "aborted", errorMessage: why,
+      } });
+    };
+    const session = this.#session;
+    if (!session || this.#busy || !this.#owns(session, options)) {
+      stop("Auto only routes the selected model of the main conversation.");
+      return stream;
+    }
+    this.#busy = true;
+    void this.#run(session, model, context, options, stream, stop).catch(() => {
+      stop("Auto could not verify the current route. Check /auto status or select a physical model.");
+    }).finally(() => { this.#busy = false; });
+    return stream;
+  }
+
+  async #run(session: AgentSession, alias: Model, context: Context, options: SimpleStreamOptions,
+    output: AssistantMessageEventStream, stop: (why: string, partial?: AssistantMessage) => void): Promise<void> {
+    let snapshot = this.store.read();
+    let policy = snapshot.policy;
+    const scope = async () => {
+      const models = await allowedModels(session.modelRegistry, session.settings);
+      if (!models.some(model => isAuto(model))) return [];
+      return permittedCandidates(models.map(model => session.modelRegistry.fitContextWindow(model, session.settings)), policy);
+    };
+    let candidates = await scope();
+    if (!this.#owns(session, options)) return stop("Auto request was cancelled or the model changed.");
+    if (!candidates.length) return stop("No authorized route. Open /auto models or select a physical model.");
+    // Materialize new, covered catalog entries before they can be used. The
+    // store's compare-and-swap never overwrites a concurrent retraction.
+    const newModels = candidates.filter(candidate => policy.models[candidate.key]?.enabled === undefined);
+    if (newModels.length) {
+      const next = structuredClone(policy);
+      for (const row of newModels) next.models[row.key] = { ...next.models[row.key], enabled: true };
+      snapshot = this.store.save(snapshot, next);
+      policy = snapshot.policy;
+    }
+    const settingsRevision = session.settings.revision;
+    await this.#quota.update(session, candidates, { signal: options.signal, stillAllowed: () =>
+      this.#owns(session, options) && session.settings.revision === settingsRevision && this.store.read().revision === snapshot.revision });
+    const { intent, branch } = this.#branch(session);
+    const local = deriveCall(context, intent.task, session.messages);
+    if (intent.restored && local.inherited && local.task.timestamp === intent.task?.timestamp) {
+      local.floor = Math.max(local.floor, local.task.complexity, intent.lastFloor ?? 1) as typeof local.floor;
+    }
+    intent.restored = false;
+    if ((local.repetitions ?? 0) >= 3) return stop("Auto stopped a repeated tool loop. Review the previous result and give a new instruction.");
+    // Keep effort pins on the branch, but hold a physical route only within its task.
+    if (intent.task?.timestamp !== local.task.timestamp) this.invalidateContext();
+    const heat = this.#heat;
+    if (heat && (heat.expires <= Date.now() || context.messages.length < heat.length ||
+      policy.providers[heat.provider]?.originHash !== heat.origin ||
+      session.modelRegistry.authStorage.credentials.list(heat.provider).filter(row => !row.disabledCause).length !== 1 ||
+      !session.modelRegistry.authStorage.credentials.list(heat.provider).some(row => row.id === heat.credential && !row.disabledCause) ||
+      prefixDigest(context, heat.length) !== heat.digest)) this.invalidateContext();
+    intent.task = local.task;
+    const judgeSnapshot = this.store.read();
+    const leaf = session.sessionManager.getLeafId();
+    const sameTurn = () => {
+      if (this.#intent !== intent) return false;
+      const current = session.sessionManager.getLeafEntry();
+      if ((current?.id ?? null) === leaf) return true;
+      // The SDK may persist this very prompt while resolving the judge's login.
+      // Permit only that one append, not a queued prompt or another branch.
+      const last = context.messages.at(-1);
+      return current?.type === "message" && current.parentId === leaf && current.message.role === "user" &&
+        last?.role === "user" && current.message.timestamp === last.timestamp;
+    };
+    const assessment = await this.#advisor.advise({ session, context, need: local, snapshot: judgeSnapshot,
+      ledger: () => this.#ledger ??= new UsageLedger(this.store.directory),
+      stillAllowed: () => this.#owns(session, options) && session.settings.revision === settingsRevision &&
+        sameTurn() && this.store.read().revision === judgeSnapshot.revision,
+      signal: options.signal,
+    });
+    const advice = assessment?.source === "low-confidence" ? undefined : assessment;
+    const needs = advice ? { ...local, floor: advice.floor, kind: advice.kind } : local;
+    const lastLevel = branch.findLast(entry => entry.type === "thinking_level_change");
+    if (lastLevel && lastLevel.id !== intent.levelEntry) {
+      const next = lastLevel.configured;
+      if (next === "auto" || (typeof next === "string" && isEffort(next))) intent.pin = next;
+      intent.levelEntry = lastLevel.id;
+    }
+    if (!sameTurn() || !this.#owns(session, options)) return stop("Auto request was cancelled or the branch changed.");
+    intent.lastFloor = needs.floor;
+    intent.stage = needs.stage;
+    persistIntent(session.sessionManager, intent);
+    const rejected = new Map<string, string>();
+    let rankingMs = 0;
+    let finalists: Route[] = [];
+    const retry = cfgRetry.get(session.settings);
+    const attempts = retry.enabled && retry.modelFallback ? Math.min(policy.routing.maxAttempts, 1 + retry.maxRetries) : 1;
+    const visited = new Set<string>();
+    let last: AssistantMessage | undefined;
+    let blockedReason: string | undefined;
+    let ranked: Route[] = [];
+    let rankIndex = 0;
+    let credentialRetry: CredentialRetry | undefined;
+    const retriedCredentials = new Set<string>();
+    for (let attempt = 0; attempt < attempts;) {
+      if (!this.#owns(session, options)) return stop("Auto request was cancelled or the model changed.");
+      if (rankIndex === ranked.length) {
+        policy = this.store.read().policy;
+        candidates = await scope();
+        const rankedAt = Date.now();
+        const quotas = (candidate: Candidate) => {
+          const decision = this.#quota.rank(session, candidate, policy.providers[candidate.model.provider]!, rankedAt);
+          if (!decision.admitted) blockedReason ??= quotaBlock;
+          return decision;
+        };
+        const started = performance.now();
+        ranked = selectRoutes({ policy, context, need: needs, riskAssessed: advice?.riskAssessed,
+          history: this.#history, contextCap: alias.contextWindow ?? undefined,
+          reject: (key, reason) => rejected.set(key, reason),
+          outputCap: Math.min(alias.maxTokens ?? Infinity, options.maxTokens ?? Infinity),
+          candidates: candidates.filter(c => {
+            if (policy.models[c.key]?.enabled !== true) return false;
+            if (Math.max(this.#cooldowns.get(c.key) ?? 0, this.#cooldowns.get(`${c.model.provider}/`) ?? 0) <= rankedAt) return true;
+            rejected.set(c.key, "cooldown");
+            return false;
+          }),
+          quota: quotas, previous: intent.selected, skip: visited, pin: intent.pin === "auto" ? undefined : intent.pin,
+          tokenizer: model => this.#tokenize(model),
+        });
+        rankingMs += performance.now() - started;
+        finalists = ranked;
+        rankIndex = 0;
+      }
+      const next = ranked[rankIndex++];
+      if (!next) break;
+      visited.add(next.key);
+      const tried = await this.#attempt(session, alias, context, options, next, output, local.stage === "recover", credentialRetry);
+      const retryKind = credentialRetry?.kind;
+      credentialRetry = undefined;
+      if (tried.kind === "skipped") {
+        blockedReason ??= tried.reason;
+        rejected.set(next.key, tried.reason ?? "account or authorization");
+        if (retryKind === "refresh") return stop("Auto stopped because the original sign-in could not be refreshed without switching accounts.", last);
+        if (retryKind === "sibling") {
+          ranked = [];
+          rankIndex = 0;
+        }
+        continue;
+      }
+      attempt++;
+      ranked = [];
+      rankIndex = 0;
+      if (tried.kind === "done") {
+        if (retryKind === "sibling") this.#cooldowns.delete(last?.errorModelScoped ? next.key : `${next.model.provider}/`);
+        if (!this.#owns(session, options) || this.#intent !== intent) { output.push(tried.event); return; }
+        // Native empty-stop recovery starts a new inference. Preserve the usage,
+        // but do not authorize an implicit second purchase for an empty answer.
+        if (next.coverage.rate && tried.event.message.stopReason === "stop" &&
+            !tried.event.message.content.some(block => block.type === "toolCall" || (block.type === "text" && block.text.trim()))) {
+          return stop("Auto stopped after an empty paid response. Check /auto usage before trying again.", tried.event.message);
+        }
+        const read = tried.event.message.usage.cacheRead;
+        this.#heat = undefined;
+        if (read > 0 && tried.credential !== undefined) {
+          this.#heat = { length: context.messages.length, digest: prefixDigest(context, context.messages.length),
+            expires: Date.now() + (next.model.promptCache?.short ?? 300) * 1000, credential: tried.credential,
+            provider: next.model.provider, origin: next.coverage.originHash };
+        }
+        intent.selected = { key: next.key, held: intent.selected?.key === next.key ? intent.selected.held + 1 : 0,
+          effort: next.effort, hotTokens: this.#heat ? read : undefined };
+        this.#physical = `${next.key} (${next.effort})`;
+        const title = `${next.key} · ${next.effort} · ${needs.stage}`;
+        const classification = advice
+          ? `${advice.source === "cached" ? "Cached judge" : "Judge"}: ${advice.judge} · ${local.kind} ${local.floor} → ${needs.kind} ${needs.floor}${advice.local.length ? ` · Local: ${advice.local.join(", ")}` : ""}`
+          : `Local classification: ${local.kind} ${local.floor}${assessment ? ` · Low confidence from ${assessment.judge}` : ""}`;
+        const risk = local.task.risks ? `\nRisk: ${local.task.risks.join(", ")} · ${advice?.riskAssessed ? "assessed by judge" : "local signal"}` : "";
+        const contextNote = local.inherited ? " · Continued task" : "";
+        const failure = local.failure ? `\nFailed tool: ${local.failure}` : "";
+        this.#decision = `${title} · Tier ${next.tier} for floor ${needs.floor} · ${next.quota.mode} quota\n${classification}${contextNote}${risk}${failure}`;
+        const selected = finalists.filter(route => route === next || !rejected.has(route.key));
+        this.#decision += `\n${explainRank(policy, needs, selected, rejected, rankingMs)}`;
+        this.#status?.(`AUTO · ${title}`);
+        output.push(tried.event);
+        return;
+      }
+      last = tried.message;
+      rejected.set(next.key, last.errorStatus ? `HTTP ${last.errorStatus}` : "provider error");
+      if (tried.committed || options.signal?.aborted) return stop("Auto stopped after a partial response. Review the last tool result before continuing.", last);
+      const status = last.errorStatus;
+      if (status === 401) {
+        if (tried.shouldRetry !== false && tried.credentialRetry?.kind === "refresh" && !retriedCredentials.has(next.key) &&
+            retry.fallbackOn !== "usage-limit" && attempt < attempts) {
+          retriedCredentials.add(next.key);
+          credentialRetry = tried.credentialRetry;
+          ranked = [next];
+          continue;
+        }
+        return stop("Auto stopped after a rejected sign-in. Check the original account before continuing.", last);
+      }
+      const billing = isBillingCapUsageLimit(status, last.errorMessage);
+      const accountCap = tried.credentialRetry?.kind === "sibling";
+      const quota = status === 402 || billing || accountCap || (status === 429 && parseRateLimitReason(last.errorMessage ?? "") === "QUOTA_EXHAUSTED");
+      const recoverable = tried.shouldRetry !== false && (status !== 403 || accountCap) &&
+        (quota || (status !== undefined && [429, 500, 502, 503, 504].includes(status)));
+      if (!recoverable || (retry.fallbackOn === "usage-limit" && !quota) || (retry.fallbackOn === "except-usage-limit" && quota)) {
+        return stop("Auto stopped after a provider error. Review /auto status before continuing.", last);
+      }
+      const delay = billing ? 6 * 3_600_000 : quota ? 30 * 60_000 : 30_000;
+      const retryAfter = tried.retryAfter ?? extractProviderRetryHint(next.model.provider, last.errorMessage, next.model.baseUrl);
+      const cooldownKey = (quota || status === 429) && !last.errorModelScoped ? `${next.model.provider}/` : next.key;
+      this.#cooldowns.set(cooldownKey, Date.now() + (billing ? Math.max(delay, retryAfter ?? 0) : retryAfter ?? delay));
+      if (accountCap && !retriedCredentials.has(next.key) && attempt < attempts) {
+        retriedCredentials.add(next.key);
+        credentialRetry = tried.credentialRetry;
+        ranked = [next];
+      }
+    }
+    const reason = blockedReason ?? (rejected.size && [...rejected.values()].every(value => value === "context")
+      ? "No model fits this context. Run /compact or enable a larger model."
+      : "No authorized route remains. Open /auto models or select a physical model.");
+    stop(`${reason}\n${explainRank(policy, needs, [], rejected, rankingMs)}`, last);
+  }
+
+  async #attempt(session: AgentSession, alias: Model, context: Context, options: SimpleStreamOptions, route: Route,
+    output: AssistantMessageEventStream, recovering: boolean, retry?: CredentialRetry): Promise<{ kind: "skipped"; reason?: string } |
+      { kind: "done"; credential?: number; event: Extract<Parameters<AssistantMessageEventStream["push"]>[0], { type: "done" }> } | AttemptError> {
+    const { model, key } = route;
+    try { this.#assertDispatchModel?.(model); } catch { return { kind: "skipped" }; }
+    const registry = session.modelRegistry;
+    const auth = registry.authStorage;
+    const sessionId = session.sessionId;
+    const settingsRevision = session.settings.revision;
+    const scope = await allowedModels(registry, session.settings);
+    const snapshot = this.store.read();
+    const provider = snapshot.policy.providers[model.provider];
+    const admitted = permittedCandidates(scope, snapshot.policy).find(candidate =>
+      candidate.key === key && candidate.model.api === model.api && candidate.model.baseUrl === model.baseUrl &&
+      (candidate.model.requestModelId ?? candidate.model.id) === (model.requestModelId ?? model.id));
+    if (!provider || !admitted || !scope.some(isAuto) || !this.#owns(session, options)) return { kind: "skipped" };
+    const rate = admitted.coverage.rate;
+    if (rate?.fingerprint !== route.coverage.rate?.fingerprint || (rate && (provider.billing !== "metered" && !provider.allowOverage))) {
+      return { kind: "skipped" };
+    }
+    const resolver = registry.resolver(model, sessionId);
+    let selected: ApiKeyResolution;
+    try {
+      selected = retry ? await retry.resolve() : await resolver({ lastChance: false, error: undefined, signal: options.signal });
+    } catch { return { kind: "skipped" }; }
+    const credentialId = idOf(selected);
+    if (retry && (credentialId === undefined || (credentialId === retry.credentialId) !== (retry.kind === "refresh"))) return { kind: "skipped" };
+    const bearer = resolvedApiKeyBearer(selected);
+    if (provider.billing !== "local" && !bearer) return { kind: "skipped" };
+    const findCredential = () => credentialId === undefined ? undefined : auth.credentials.list(model.provider).find(item => item.id === credentialId);
+    const row = findCredential();
+    const planRate = admitted.coverage.planRate;
+    if ((planRate && row?.credential.type !== "oauth") || (retry && !row) || row?.disabledCause ||
+        (provider.billing === "subscription" && !provider.hardCapConfirmed &&
+        (!row || (row.credential.type !== "oauth" && row.credential.source !== "login")))) return { kind: "skipped" };
+    const blocked = () => {
+      if (credentialId === undefined) return false;
+      if (!auth.sessions.permits(model.provider, sessionId, credentialId)) return true;
+      if (planRate) {
+        const active = findCredential();
+        if (active?.credential.type !== "oauth" || active.disabledCause) return true;
+      }
+      return auth.limits.credentialBlocks(model.provider, sessionId, model.id).some(block =>
+        block.credentialId === credentialId && (block.blockedUntilMs ?? 0) > Date.now());
+    };
+    if (blocked()) return { kind: "skipped" };
+    const effectiveQuota = () => {
+      const current = findCredential()?.credential;
+      return quotaFor(this.#quota.windows(admitted), { provider: model.provider, modelId: model.id,
+        accountId: current?.type === "oauth" ? current.accountId : undefined }, Date.now(), provider);
+    };
+    if (!effectiveQuota().admitted) return { kind: "skipped", reason: quotaBlock };
+    const recheck = () => {
+      if (!this.#owns(session, options) || this.store.read().revision !== snapshot.revision || session.settings.revision !== settingsRevision ||
+          blocked() || !effectiveQuota().admitted) {
+        throw new Error("Auto authorization changed before dispatch.");
+      }
+    };
+    try { recheck(); } catch { return { kind: "skipped" }; }
+    let usedCredential = false;
+    const safeResolver: ApiKeyResolver = request => {
+      recheck();
+      if (request.error !== undefined || request.lastChance) throw new Error("Auto owns retries for this inference.");
+      usedCredential = credentialId !== undefined;
+      return selected;
+    };
+    const maxTokens = Math.min(route.outputLimit, alias.maxTokens ?? Infinity, model.maxTokens ?? 0,
+      options.maxTokens ?? Infinity, snapshot.policy.routing.outputTokenCap ?? Infinity);
+    if (rate && !provider.budget?.maxUsd) return { kind: "skipped" };
+    let lease: string | undefined;
+    if (provider.budget) {
+      this.#ledger ??= new UsageLedger(this.store.directory);
+      lease = this.#ledger.reserve({ provider: model.provider, budget: provider.budget,
+        kind: this.#intent!.task!.kind, now: Date.now(), maxUsd: rate ? rateBound(rate, maxTokens) : 0, purpose: recovering ? "recovery" : "routing" });
+      if (!lease) return { kind: "skipped", reason: "Auto budget exhausted. Review the provider limits in /auto models." };
+    }
+    let start: Extract<Parameters<AssistantMessageEventStream["push"]>[0], { type: "start" }> | undefined;
+    let committed = false;
+    let partial: AssistantMessage | undefined;
+    let terminal: AssistantMessage | undefined;
+    let retryAfter: number | undefined;
+    let shouldRetry: boolean | undefined;
+    let matchingResponse = false;
+    let payloadReady = false;
+    let httpAttempted = false;
+    let httpStatus: number | undefined;
+    const fetch = options.fetch ?? globalThis.fetch;
+    let firstMs: number | undefined;
+    let sentAt = performance.now();
+    let discarded = false;
+    let succeeded = false;
+    const origin = new URL(model.baseUrl).origin;
+    const attemptAbort = new AbortController();
+    const signal = options.signal ? AbortSignal.any([options.signal, attemptAbort.signal]) : attemptAbort.signal;
+    try {
+      recheck();
+      // OMP adds Claude's thinking budget to options.maxTokens, up to the
+      // model ceiling. Cap that ceiling for this call, never the shared catalog.
+      const dispatchModel = model.api === "anthropic-messages" && maxTokens < (model.maxTokens ?? 0)
+        ? { ...model, maxTokens } : model;
+      const source = await this.#dispatch!(dispatchModel, { ...context, messages: normalizeMessagesForProvider(context.messages, model) }, {
+        signal, sessionId, cursorRole: "main", maxTokens, toolChoice: options.toolChoice,
+        apiKey: safeResolver, maxHttpAttempts: 1, maxRetryDelayMs: 0, preferWebsockets: false, deltaTunnel: false,
+        ...(planRate || rate ? { serviceTier: "default" } : {}),
+        fetch: async (target, init) => {
+          recheck();
+          const url = new URL(target instanceof Request ? target.url : target);
+          if (!payloadReady || httpAttempted || url.origin !== origin || url.username || url.password) {
+            const error = new Error("Auto rejected a probe, implicit retry or unapproved destination.");
+            attemptAbort.abort(error);
+            throw error;
+          }
+          const paid = rate ? await verifyMeteredRequest(target, init, model.id, maxTokens) : undefined;
+          recheck();
+          if (httpAttempted) throw new Error("Auto rejected a concurrent request.");
+          httpAttempted = true;
+          sentAt = performance.now();
+          const response = paid ? await fetch(paid) : await fetch(target, { ...init, redirect: "error" });
+          httpStatus = response.status;
+          matchingResponse = usedCredential;
+          retryAfter = getRetryAfterMsFromHeaders(response.headers);
+          shouldRetry = getShouldRetryFromHeaders(response.headers);
+          return response;
+        },
+        ...(route.effort === "off" && model.reasoning ? { disableReasoning: true } : {}),
+        reasoning: route.effort === "off" || route.effort === "native" ? undefined : toEffort[route.effort],
+        onPayload: async (payload, physical, signal) => {
+          recheck();
+          const replacement = await options.onPayload?.(payload, physical, signal);
+          recheck();
+          payloadReady = true;
+          return replacement;
+        },
+        onResponse: async (response, physical, signal) => {
+          matchingResponse = response.credentialId === undefined ? usedCredential : response.credentialId === credentialId;
+          retryAfter = getRetryAfterMsFromHeaders(response.headers) ?? retryAfter;
+          shouldRetry = getShouldRetryFromHeaders(response.headers) ?? shouldRetry;
+          await options.onResponse?.(response, physical, signal);
+        },
+        onProviderRetry: options.onProviderRetry,
+        onDiscardedAttempt: (...args) => { discarded = true; return options.onDiscardedAttempt?.(...args); },
+      });
+      for await (const event of source) {
+        if (event.type === "error") {
+          terminal = event.error;
+          const failed = httpStatus !== undefined && httpStatus >= 400 && httpStatus !== event.error.errorStatus
+            ? { ...event.error, errorStatus: httpStatus } : event.error;
+          const surfaced = committed || failed.content.length > 0;
+          let credentialRetry: CredentialRetry | undefined;
+          if (!surfaced && shouldRetry !== false && matchingResponse && row && bearer && credentialId !== undefined) {
+            if (!retry && failed.errorStatus === 401 && row.credential.type === "oauth") {
+              credentialRetry = { kind: "refresh", credentialId, resolve: async () => {
+                recheck();
+                const updated = await resolver({ lastChance: false, error: new ProviderHttpError("Rejected sign-in", 401),
+                  previousKey: bearer, signal: options.signal });
+                return resolvedApiKeyBearer(updated) !== bearer ? updated : undefined;
+              } };
+            }
+            const failureText = failed.errorMessage ?? "";
+            if ((failed.errorStatus === 429 || failed.errorStatus === 403) &&
+                /\b(?:this|your) account\b/i.test(failureText) &&
+                !/\b(?:organization|org|team|workspace|project|tenant)\b/i.test(failureText) &&
+                isAccountScopedCapText(failureText) && !isBillingCapUsageLimit(failed.errorStatus, failureText)) {
+              credentialRetry = { kind: "sibling", credentialId, resolve: async () => {
+                recheck();
+                if (!auth.credentials.list(model.provider).some(other => other.id !== credentialId && !other.disabledCause &&
+                  auth.sessions.permits(model.provider, sessionId, other.id))) return;
+                const deadline = AbortSignal.timeout(300);
+                const signal = options.signal ? AbortSignal.any([options.signal, deadline]) : deadline;
+                const ended = Promise.withResolvers<undefined>();
+                const cancel = () => ended.resolve(undefined);
+                signal.addEventListener("abort", cancel, { once: true });
+                try {
+                  signal.throwIfAborted();
+                  const blocked = await Promise.race([ended.promise,
+                    auth.limits.markReached(model.provider, sessionId, {
+                      baseUrl: model.baseUrl, modelId: model.id, credentialId, modelScoped: failed.errorModelScoped,
+                      retryAfterMs: retryAfter ?? extractProviderRetryHint(model.provider, failed.errorMessage, model.baseUrl),
+                      providerTimed: retryAfter !== undefined, signal,
+                    }),
+                  ]);
+                  if (!blocked?.switched) return;
+                  // markReached blocks the failed account, which is now expected.
+                  if (!this.#owns(session, options) || this.store.read().revision !== snapshot.revision ||
+                      session.settings.revision !== settingsRevision) return;
+                  return resolver({ lastChance: false, error: undefined, signal: options.signal });
+                } finally { signal.removeEventListener("abort", cancel); }
+              } };
+            }
+          }
+          return { kind: "error", message: failed, committed: surfaced, retryAfter, shouldRetry, credentialRetry };
+        }
+        if (event.type === "start" && event.partial.content.length === 0) { start = event; continue; }
+        committed = true;
+        if (start) { output.push(start); start = undefined; }
+        if (event.type === "done") {
+          terminal = event.message;
+          succeeded = true;
+          return { kind: "done", event, credential: credentialId };
+        }
+        if (event.type === "text_delta" || event.type === "thinking_delta" || event.type === "toolcall_delta") {
+          firstMs ??= performance.now() - sentAt;
+        }
+        if ("partial" in event) partial = event.partial;
+        output.push(event);
+      }
+    } catch { /* An unknown exit is non-replayable; do not emit provider exception text. */ }
+    finally {
+      if (!options.signal?.aborted && (httpAttempted || terminal)) {
+        this.#history.record(route, route.effort, succeeded, firstMs, terminal?.usage.output, performance.now() - sentAt);
+      }
+      if (lease) {
+        const usd = rate ? (succeeded && terminal && !discarded ? observedCharge(rate, terminal, maxTokens) : undefined)
+          : terminal ? 0 : undefined;
+        this.#ledger?.settle(lease, rate && !httpAttempted ? { state: "released" } :
+          usd === undefined ? { state: "uncertain" } : { state: "settled", usd });
+      }
+    }
+    return { kind: "error", committed: true, message: partial ?? {
+      role: "assistant", model: model.id, provider: model.provider, api: model.api, content: [], usage: emptyUsage,
+      timestamp: Date.now(), stopReason: "error", errorMessage: "The transport stopped without a terminal event.",
+    } };
+  }
+}

@@ -136,6 +136,7 @@ export class InferenceRouter {
   #historyWarningShown = false;
   #observationTask: ActiveObservationTask | undefined;
   #runObservationTaskId: string | undefined;
+  #modelSelectionRevision = 0;
   #outcomes: OutcomeTracker;
 
   constructor(agentDir: string, assertDispatchModel?: (model: Model) => void) {
@@ -154,9 +155,12 @@ export class InferenceRouter {
     this.#session = session;
     this.#dispatch = createSettingsAwareStreamFn(session.settings, streamSimple, { disableServerSideFallback: true });
     const unsubscribe = session.subscribe(event => {
-      if (event.type === "model_changed" && !isAuto(session.model)) this.resetIntent();
-      else if (event.type === "turn_end") this.#outcomes.turnEnd(session, event);
-      else if (event.type === "agent_end") {
+      if (event.type === "model_changed") {
+        this.#modelSelectionRevision++;
+        if (!isAuto(session.model)) this.resetIntent();
+      } else if (event.type === "turn_end") {
+        this.#outcomes.turnEnd(session, event);
+      } else if (event.type === "agent_end") {
         const lastAssistant = [...(event.messages ?? [])].reverse().find(message => message.role === "assistant");
         const interrupted = lastAssistant?.role === "assistant" &&
           (lastAssistant.stopReason === "aborted" || lastAssistant.stopReason === "error");
@@ -200,6 +204,7 @@ export class InferenceRouter {
   }
   learningChanged(): void {
     this.#observationTask = undefined;
+    this.#runObservationTaskId = undefined;
     this.#outcomes.reset();
   }
   feedback(action: FeedbackAction): string {
@@ -232,7 +237,7 @@ export class InferenceRouter {
   #outcomesActive(session: AgentSession): { taskId: string; generation: number } | undefined {
     if (this.#session !== session) return;
     const active = this.#observationTask;
-    if (!active || active.sessionId !== session.sessionId) return;
+    if (!active || active.sessionId !== session.sessionId || this.#runObservationTaskId !== active.taskId) return;
     return { taskId: active.taskId, generation: active.generation };
   }
   #emitOutcomeSignals(signals: readonly ObservationSignal[]): boolean {
@@ -356,10 +361,12 @@ export class InferenceRouter {
     }
     const store = this.#observations;
     if (store.unavailable) return "Learning: unavailable";
+    const noticeVersion = store.noticeVersion();
+    if (noticeVersion === undefined) return "Learning: unavailable";
     const state = store.state();
     if (state.mode === "off") return "Learning: off";
     if (state.mode === "observe") return "Learning: observe";
-    if (store.noticeVersion() < OBSERVATION_NOTICE_VERSION && !this.#historyNotice) return "Learning: session only";
+    if (noticeVersion < OBSERVATION_NOTICE_VERSION && !this.#historyNotice) return "Learning: session only";
     return "Learning: on · local only · ranking unchanged";
   }
   #warnHistory(): void {
@@ -377,17 +384,19 @@ export class InferenceRouter {
     }
     const store = this.#observations;
     if (store.unavailable) { this.#warnHistory(); return undefined; }
+    const noticeVersion = store.noticeVersion();
+    if (noticeVersion === undefined) { this.#warnHistory(); return undefined; }
     const state = store.state();
     if (state.mode === "off") return undefined;
-    if (store.noticeVersion() < OBSERVATION_NOTICE_VERSION) {
+    if (noticeVersion < OBSERVATION_NOTICE_VERSION) {
       if (!this.#historyNotice) return undefined;
       try { this.#historyNotice(OBSERVATION_NOTICE); } catch { return undefined; }
-      store.markNoticeShown();
+      if (!store.markNoticeShown()) { this.#warnHistory(); return undefined; }
     }
     return store;
   }
   #attachObservation(observation: PendingObservation, session: AgentSession, intent: BranchIntent, need: CallNeeds,
-    now: number, inputEntry: string | null, restored: boolean, midTask: boolean): void {
+    now: number, inputEntry: string | null, midTask: boolean): void {
     const current = this.#observationTask;
     const sameEntry = current?.inputEntry == null || inputEntry == null || current.inputEntry === inputEntry;
     const retargetSame = !need.retargeted || (current?.inputEntry != null && current.inputEntry === inputEntry);
@@ -412,7 +421,7 @@ export class InferenceRouter {
         taskId: crypto.randomUUID(), sessionId: session.sessionId, intent, taskTimestamp: need.task.timestamp,
         inputEntry, startedAt: now, lastActivityAt: now, rootKind: need.task.kind, complexity: need.task.complexity,
         preference: need.task.preference, status: "open", rating: "unknown",
-        observationComplete: !(restored && midTask), sequence: 0, generation: observation.generation,
+        observationComplete: !midTask, sequence: 0, generation: observation.generation,
       };
       this.#observationTask = active;
     }
@@ -517,7 +526,10 @@ export class InferenceRouter {
       } else if (active) {
         active.lastActivityAt = task.lastActivityAt;
       }
-    } catch { this.#warnHistory(); }
+    } catch {
+      if (observation.activeTask) observation.activeTask.observationComplete = false;
+      this.#warnHistory();
+    }
   }
   #closeObservationTask(session: AgentSession, interrupted = false): void {
     const active = this.#observationTask;
@@ -574,15 +586,18 @@ export class InferenceRouter {
       const snapshot = this.store.read();
       if (cfgOffline.get(session.settings)) return `OMP is offline. Showing cached quota.\n${this.describeUsage(snapshot.policy)}`;
       const revision = session.settings.revision;
-      const stillAllowed = () => this.#session === session && !this.#busy && session.settings.revision === revision &&
-        this.store.read().revision === snapshot.revision;
+      const selectionRevision = this.#modelSelectionRevision;
+      const sessionId = session.sessionId;
+      const stillAllowed = () => this.#session === session && session.sessionId === sessionId && !this.#busy &&
+        session.settings.revision === revision && this.store.read().revision === snapshot.revision;
+      const ownsHistory = () => isAuto(session.model) && this.#modelSelectionRevision === selectionRevision && stillAllowed();
       const candidates = permittedCandidates(await allowedModels(session.modelRegistry, session.settings), snapshot.policy);
-      const historyStore = isAuto(session.model) ? this.#historyStore(session) : undefined;
+      const historyStore = ownsHistory() ? this.#historyStore(session) : undefined;
       const generation = historyStore?.state().generation;
       const snapshots: { candidate: Candidate; windows: readonly QuotaWindow[] }[] = [];
       const refreshed = await this.#quota.update(session, candidates, { refresh: true, stillAllowed,
         onSnapshot: historyStore && generation !== undefined ? (candidate, windows) => { snapshots.push({ candidate, windows }); } : undefined });
-      this.#appendQuotaSnapshots(snapshots, historyStore, generation);
+      if (historyStore && ownsHistory()) this.#appendQuotaSnapshots(snapshots, historyStore, generation);
       const heading = refreshed.updated ? "Quota refreshed." : refreshed.supported ? "No new quota reports. Showing cached quota." :
         "No approved endpoint reports quota in this session.";
       return `${heading}\n${this.describeUsage(this.store.read().policy)}`;
@@ -657,7 +672,6 @@ export class InferenceRouter {
 
   async #run(session: AgentSession, alias: Model, context: Context, options: SimpleStreamOptions,
     output: AssistantMessageEventStream, stop: (why: string, partial?: AssistantMessage) => void): Promise<void> {
-    this.#runObservationTaskId = undefined;
     let snapshot = this.store.read();
     let policy = snapshot.policy;
     const scope = async () => {
@@ -698,18 +712,18 @@ export class InferenceRouter {
     }
     const { intent, branch } = this.#branch(session);
     const local = deriveCall(context, intent.task, session.messages);
-    const restoredIntent = intent.restored === true;
     if (intent.restored && local.inherited && local.task.timestamp === intent.task?.timestamp) {
       local.floor = Math.max(local.floor, local.task.complexity, intent.lastFloor ?? 1) as typeof local.floor;
     }
     intent.restored = false;
     if (observation) {
       const inputEntry = this.#latestUserEntry(session);
-      const taskIndex = context.messages.findLastIndex(message =>
-        message.role === "user" && message.timestamp === local.task.timestamp);
-      const midTask = taskIndex >= 0 && context.messages.slice(taskIndex + 1).some(message =>
-        message.role === "toolResult" || message.role === "assistant");
-      this.#attachObservation(observation, session, intent, local, Date.now(), inputEntry, restoredIntent, midTask);
+      const objective = context.messages.findLastIndex(message =>
+        message.role === "user" && (local.retargeted || message.timestamp === local.task.timestamp));
+      const midTask = (objective >= 0 || intent.task?.timestamp === local.task.timestamp) &&
+        context.messages.some((message, index) => index > objective &&
+          (message.role === "toolResult" || message.role === "assistant"));
+      this.#attachObservation(observation, session, intent, local, Date.now(), inputEntry, midTask);
       observation.phase = local.stage;
       observation.effectiveKind = local.kind;
       observation.floor = local.floor;
@@ -748,7 +762,13 @@ export class InferenceRouter {
       stillAllowed: () => this.#owns(session, options) && session.settings.revision === settingsRevision &&
         sameTurn() && this.store.read().revision === judgeSnapshot.revision,
       signal: options.signal,
-      onRequest: observation ? outcome => this.#recordJudgeAttempt(observation, judgeSnapshot.policy, session, outcome) : undefined,
+      onRequest: observation ? outcome => {
+        try { this.#recordJudgeAttempt(observation, judgeSnapshot.policy, session, outcome); }
+        catch {
+          if (observation.activeTask) observation.activeTask.observationComplete = false;
+          this.#warnHistory();
+        }
+      } : undefined,
     });
     if (observation) observation.classificationMs = performance.now() - classificationStarted;
     const advice = assessment?.source === "low-confidence" ? undefined : assessment;
@@ -949,13 +969,15 @@ export class InferenceRouter {
         ranked = [next];
       }
     }
-    const contextOnly = rejected.size > 0 && [...rejected.values()].every(value => value === "context");
-    const reason = blockedReason ?? (contextOnly
+    const exclusions = [...rejected.values()];
+    const contextOnly = exclusions.length > 0 && exclusions.every(value => value === "context");
+    const quotaOnly = exclusions.length > 0 && exclusions.every(value => value === "quota or reserve");
+    const reason = blockedReason ?? (quotaOnly ? quotaBlock : contextOnly
       ? "No model fits this context. Run /compact or enable a larger model."
       : "No authorized route remains. Open /auto models or select a physical model.");
     if (observation) {
       const cause: BlockingReason = contextOnly ? "context"
-        : blockedReason === quotaBlock || lastFailureReason === "quota" ? "quota"
+        : quotaOnly || blockedReason === quotaBlock || lastFailureReason === "quota" ? "quota"
           : blockedReason?.startsWith("Auto budget") || lastFailureReason === "budget" ? "budget"
             : lastFailureReason ? "provider" : "authorization";
       observation.blockedReason ??= cause;
@@ -1275,7 +1297,10 @@ export class InferenceRouter {
             ...(settledMicroUsd !== undefined ? { settledMicroUsd } : {}),
             state: settlementState, committed, discarded,
           });
-        } catch { /* Observation is optional. */ }
+        } catch {
+          if (observation.activeTask) observation.activeTask.observationComplete = false;
+          this.#warnHistory();
+        }
       }
     }
     return { kind: "error", committed: true, message: partial ?? {

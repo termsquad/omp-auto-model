@@ -390,12 +390,20 @@ export function installModelPool(pi: ExtensionAPI, router: InferenceRouter, shad
         ctx.ui.notify("Use /omp-auto stats [7d|30d|90d].", "warning");
         return;
       }
-      if (!ctx.isIdle() || ctx.hasPendingMessages()) {
+      const ready = () => {
+        if (ctx.isIdle() && !ctx.hasPendingMessages()) return true;
         ctx.ui.notify("Wait for the current turn and queued messages before viewing stats.", "warning");
+        return false;
+      };
+      if (!ready()) return;
+      const scopeRevision = settings.revision;
+      const scoped = await allowedModels(ctx.modelRegistry, settings);
+      if (!ready()) return;
+      if (settings.revision !== scopeRevision) {
+        ctx.ui.notify("Model scope changed. Run /auto stats again.", "warning");
         return;
       }
-      const scoped = await allowedModels(ctx.modelRegistry, settings);
-      const candidates = permittedCandidates(scoped.map(model => ctx.modelRegistry.fitContextWindow(model, settings)), before.policy);
+      const candidates = permittedCandidates(scoped.map(model => ctx.modelRegistry.fitContextWindow(model, settings)), store.read().policy);
       await showStats(ctx, store.directory, operation, candidates);
       return;
     }

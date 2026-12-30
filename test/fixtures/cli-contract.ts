@@ -20,20 +20,33 @@ function removeFixtureDirectory(dir: string): void {
   rmSync(dir, { recursive: true, force: true });
 }
 
-export function inspectFixture(launcher?: string) {
+export interface InspectFixture {
+  dir: string;
+  agentDir: string;
+  command: string[];
+  env: Record<string, string>;
+  cleanup: () => void;
+}
+
+export function inspectFixture(launcher?: string): InspectFixture {
   const omp = process.env.OMP_CONTRACT_BINARY;
   if (!omp) throw new Error("Set OMP_CONTRACT_BINARY to the published OMP 19.8.15 executable");
   const dir = mkdtempSync(join(process.env.HOME!, "inspect-"));
   const agentDir = join(dir, "agent");
-  const store = new PolicyStore(agentDir);
-  store.save(store.read(), policySchema.parse({
-    version: 1, aliasHint: { contextWindow: 1_000_000, maxTokens: 131_072 },
-    providers: Object.fromEntries([A, B].map(id => [id, {
-      enabled: true, billing: "subscription", coverage: "capped-plan", hardCapConfirmed: true,
-      originHash: modelOrigin(`https://${id}.invalid`)!.originHash,
-    }])),
-    models: { [`${A}/shared`]: { tier: 2, speed: .95, enabled: true }, [`${B}/shared`]: { tier: 3, speed: .1, enabled: true } },
-  }));
+  try {
+    const store = new PolicyStore(agentDir);
+    store.save(store.read(), policySchema.parse({
+      version: 1, aliasHint: { contextWindow: 1_000_000, maxTokens: 131_072 },
+      providers: Object.fromEntries([A, B].map(id => [id, {
+        enabled: true, billing: "subscription", coverage: "capped-plan", hardCapConfirmed: true,
+        originHash: modelOrigin(`https://${id}.invalid`)!.originHash,
+      }])),
+      models: { [`${A}/shared`]: { tier: 2, speed: .95, enabled: true }, [`${B}/shared`]: { tier: 3, speed: .1, enabled: true } },
+    }));
+  } catch (error) {
+    try { removeFixtureDirectory(dir); } catch { /* Preserve the initialization failure. */ }
+    throw error;
+  }
   const executable = launcher ?? join(import.meta.dir, "../../src/cli.ts");
   return {
     dir, agentDir,

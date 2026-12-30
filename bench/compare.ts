@@ -7,22 +7,31 @@ import { deriveCall, measureContext, selectRoutes, type ContextLimits, type Rout
 import { quotaFor, type QuotaWindow } from "../src/core/quota";
 import { build, contextFor, tokenizer } from "./fixtures";
 
-const args = parseArgs({ options: {
-  mode: { type: "string", default: "replay" },
-  input: { type: "string" },
-  seed: { type: "string", default: "42" },
-} }).values;
-const seed = Number(args.seed);
-if (args.mode !== "replay" || !args.input || !Number.isInteger(seed)) {
-  throw new Error("Use --mode replay, an input file, and an integer --seed. This benchmark never calls a provider.");
-}
-
 const scalar = z.union([z.string(), z.number().finite(), z.boolean(), z.null()]);
-const flat = z.record(z.string(), scalar);
-const safeIssuePath = new Set(["version", "id", "family", "steps", "at", "context", "available", "windows",
-  "expectedFloor", "effects", "messages", "role", "timestamp", "content", "provider", "api", "model",
-  "stopReason", "toolCallId", "toolName", "isError", "tools", "name", "description", "parameters",
-  "systemPrompt", "scope", "fetchedAt", "remaining", "resetsAt", "durationMs", "exhausted", "unit", "id"]);
+const sensitiveKey = /(?:api[-_]?key|access[-_]?key|secret[-_]?key|access[-_]?token|refresh[-_]?token|session[-_]?token|token\b|secret\b|client[-_]?secret|api[-_]?secret|password\b|passwd\b|passphrase\b|pwd\b|credential|authorization|bearer\b|cookie|private[-_]?key|base[-_]?url|base[-_]?uri|endpoint|headers?\b|url\b|uri\b|hostname\b|host\b|origin\b|proxy\b|(?:^|[._-])auth(?:$|[._-]))/i;
+const endpointValue = /[a-z][a-z0-9+.-]*:\/\//i;
+const flat = z.record(z.string(), scalar).superRefine((value, ctx) => {
+  for (const [key, item] of Object.entries(value)) {
+    if (sensitiveKey.test(key)) {
+      ctx.addIssue({ code: "custom", path: [key], message: "sensitive field" });
+      return;
+    }
+    if (typeof item === "string" && endpointValue.test(item)) {
+      ctx.addIssue({ code: "custom", path: [key], message: "endpoint value" });
+      return;
+    }
+  }
+});
+const safeIssuePath: Record<string, true> = {
+  version: true, id: true, family: true, steps: true, at: true, context: true, available: true, windows: true,
+  expectedFloor: true, effects: true, messages: true, role: true, timestamp: true, content: true, provider: true,
+  api: true, model: true, stopReason: true, toolCallId: true, toolName: true, isError: true, tools: true, name: true,
+  description: true, parameters: true, systemPrompt: true, scope: true, fetchedAt: true, remaining: true,
+  resetsAt: true, durationMs: true, exhausted: true, unit: true, windowId: true, resetKind: true, used: true,
+  limit: true, conflicting: true, accountId: true, projectId: true, orgId: true, modelId: true, tier: true,
+  shared: true, sharedGroup: true, arguments: true, thoughtSignature: true, rawBlock: true, customWireName: true,
+  type: true, text: true, mimeType: true, data: true,
+};
 const textBlock = z.strictObject({ type: z.literal("text"), text: z.string().max(50_000) });
 const imageBlock = z.strictObject({ type: z.literal("image"), mimeType: z.literal("image/png"), data: z.string().max(256) });
 const contentBlock = z.union([textBlock, imageBlock]);
@@ -70,7 +79,7 @@ const quotaWindow = z.strictObject({
   unit: z.enum(["percent", "tokens", "requests", "credits", "usd", "kwh", "minutes", "bytes", "unknown"]).optional(),
   resetKind: z.enum(["incremental", "unspecified"]).optional(),
   used: z.number().finite().nonnegative().optional(), limit: z.number().finite().positive().optional(),
-  windowId: z.string().min(1).max(64).optional(), conflicting: z.boolean().optional(),
+  windowId: z.union([z.string().min(1).max(64), z.number().finite()]).optional(), conflicting: z.boolean().optional(),
 });
 const step = z.strictObject({
   at: z.number().finite().nonnegative(), context, available: z.array(z.number().int().min(0)).min(1).max(8),
@@ -85,12 +94,20 @@ const sessionSchema = z.strictObject({
 
 type ParsedStep = z.infer<typeof step>;
 type ParsedSession = z.infer<typeof sessionSchema>;
-type Session = ParsedSession & { line: number };
+export type Session = ParsedSession & { line: number };
+export type ReplaySelector = typeof selectRoutes;
 type ArmStep = { selected: string | null; effort: string | null; floor: Tier; blocked: boolean; observed_path_only: boolean };
 type Arm = { arm: string; steps: ArmStep[]; resolution: null };
 
 function invalid(line: number, reason: string): never {
   throw new Error(`Session line ${line}: ${reason}`);
+}
+
+function issueReason(issue: { code?: string; message?: string } | undefined): string {
+  if (issue?.code === "custom" && (issue.message === "sensitive field" || issue.message === "endpoint value")) {
+    return issue.message;
+  }
+  return issue?.code ?? "invalid";
 }
 
 const fixtureUsage = { input: 1, output: 1, cacheRead: 0, cacheWrite: 0, totalTokens: 2,
@@ -113,7 +130,7 @@ function fixtureContext(value: z.infer<typeof context>): Context {
   } as unknown as Context;
 }
 
-function readSessions(path: string): Session[] {
+export function readSessions(path: string): Session[] {
   const sessions: Session[] = [];
   const seen = new Set<string>();
   for (const [index, text] of readFileSync(path, "utf8").split("\n").entries()) {
@@ -125,16 +142,25 @@ function readSessions(path: string): Session[] {
     if (!parsed.success) {
       const issue = parsed.error.issues[0];
       const safePath = issue?.path.map(segment => typeof segment === "number" ? String(segment)
-        : typeof segment === "string" && safeIssuePath.has(segment) ? segment : "field").join(".") || "session";
-      invalid(line, `${safePath} ${issue?.code ?? "invalid"}`);
+        : typeof segment === "string" && Object.hasOwn(safeIssuePath, segment) ? segment : "field").join(".") || "session";
+      invalid(line, `${safePath} ${issueReason(issue)}`);
     }
     const session = parsed.data;
     if (seen.has(session.id)) invalid(line, "duplicate session id");
     seen.add(session.id);
     let previous: number | undefined;
-    for (const item of session.steps) {
+    let previousEffects: number | undefined;
+    for (const [index, item] of session.steps.entries()) {
       if (previous !== undefined && item.at <= previous) invalid(line, "step times must increase");
+      if (item.context.messages.some(message => message.timestamp > item.at)) {
+        invalid(line, `step ${index + 1} message timestamp is after the step clock`);
+      }
+      if (item.windows.some(window => window.fetchedAt > item.at)) {
+        invalid(line, `step ${index + 1} quota timestamp is after the step clock`);
+      }
       previous = item.at;
+      if (previousEffects !== undefined && item.effects < previousEffects) invalid(line, "effects must be cumulative");
+      previousEffects = item.effects;
       if (new Set(item.available).size !== item.available.length) invalid(line, "duplicate available index");
       for (const available of item.available) if (available < 0 || available >= 8) invalid(line, "available index outside pool");
     }
@@ -154,7 +180,7 @@ function inputFor(item: ParsedStep) {
     need, context: source,
     candidates: item.available.map(index => list[index]!),
     policy, tokenizer,
-    quota: (candidate: (typeof list)[number]) => quotaFor(item.windows as QuotaWindow[],
+    quota: (candidate: (typeof list)[number]) => quotaFor(item.windows as unknown as QuotaWindow[],
       { provider: candidate.model.provider, modelId: candidate.model.id }, item.at, provider),
   };
 }
@@ -163,24 +189,52 @@ function keyOrder(a: Route, b: Route): number {
   return a.key < b.key ? -1 : a.key > b.key ? 1 : 0;
 }
 
-function fixedResult(route: Route | undefined, measured: ContextLimits, item: ParsedStep) {
+function seededOrder(keys: readonly string[], replaySeed: number): string[] {
+  const order = [...keys].sort((a, b) => (a < b ? -1 : a > b ? 1 : 0));
+  let state = (Math.trunc(replaySeed) >>> 0) ^ 0x9e3779b9;
+  const next = () => {
+    state = (state + 0x6d2b79f5) >>> 0;
+    let value = state;
+    value = Math.imul(value ^ (value >>> 15), value | 1);
+    value ^= value + Math.imul(value ^ (value >>> 7), value | 61);
+    return ((value ^ (value >>> 14)) >>> 0) / 4294967296;
+  };
+  for (let index = order.length - 1; index > 0; index--) {
+    const swap = Math.floor(next() * (index + 1));
+    [order[index], order[swap]] = [order[swap]!, order[index]!];
+  }
+  return order;
+}
+
+function rotationRoute(order: readonly string[], previousKey: string | undefined, eligible: readonly Route[]): Route | undefined {
+  if (!eligible.length || !order.length) return undefined;
+  const byKey = new Map(eligible.map(route => [route.key, route] as const));
+  const start = previousKey === undefined ? 0 : (order.indexOf(previousKey) + 1) % order.length;
+  for (let offset = 0; offset < order.length; offset++) {
+    const route = byKey.get(order[(start + offset) % order.length]!);
+    if (route) return route;
+  }
+  return undefined;
+}
+
+function fixedResult(route: Route | undefined, measured: ContextLimits, item: ParsedStep, select: ReplaySelector) {
   if (!route) return { selected: null, effort: null, blocked: true };
   const input = inputFor(item);
-  const viable = selectRoutes({ ...input, pin: route.effort === "native" ? undefined : route.effort }, measured)
+  const viable = select({ ...input, pin: route.effort === "native" ? undefined : route.effort }, measured)
     .some(candidate => candidate.key === route.key && candidate.effort === route.effort);
   return viable ? { selected: route.key, effort: route.effort, blocked: false }
     : { selected: null, effort: null, blocked: true };
 }
 
-function runSession(session: Session) {
+export function runSession(session: Session, replaySeed: number, select: ReplaySelector = selectRoutes) {
   const steps: ArmStep[][] = [];
   const initialInput = inputFor(session.steps[0]!);
   const initialMeasured = measureContext(initialInput);
-  const initial = selectRoutes(initialInput, initialMeasured);
+  const initial = select(initialInput, initialMeasured);
   const economy = [...initial].sort((a, b) => a.expectedUsd - b.expectedUsd || a.tier - b.tier || keyOrder(a, b))[0];
   const capable = [...initial].sort((a, b) => b.tier - a.tier || keyOrder(a, b))[0];
-  const rotation = [...initial].sort(keyOrder);
-  const rotationOffset = rotation.length ? ((seed % rotation.length) + rotation.length) % rotation.length : 0;
+  const rotationOrder = seededOrder(list.map(candidate => candidate.key), replaySeed);
+  let rotationKey: string | undefined;
   const previous: Record<string, SelectionState | undefined> = { base: undefined, candidate: undefined };
   for (const [index, item] of session.steps.entries()) {
     const input = inputFor(item);
@@ -188,7 +242,7 @@ function runSession(session: Session) {
     const measured = measureContext(input);
     const dynamic = (arm: string) => {
       const rejected = new Map<string, string>();
-      const routes = selectRoutes({ ...input, previous: previous[arm],
+      const routes = select({ ...input, previous: previous[arm],
         reject: (key, reason) => rejected.set(key, reason) }, measured);
       const snapshot = {
         routes: routes.map(route => ({
@@ -211,13 +265,15 @@ function runSession(session: Session) {
     if (!isDeepStrictEqual(baseDynamic.snapshot, candidateDynamic.snapshot)) {
       invalid(session.line, `step ${index + 1} selector parity mismatch`);
     }
-    const rotate = rotation.length ? rotation[(index + rotationOffset) % rotation.length] : undefined;
+    const rotate = rotationRoute(rotationOrder, rotationKey, select(input, measured));
+    if (rotate) rotationKey = rotate.key;
     steps.push([
       { ...baseDynamic.result, floor: input.need.floor, observed_path_only: false },
       { ...candidateDynamic.result, floor: input.need.floor, observed_path_only: false },
-      { ...fixedResult(economy, measured, item), floor: input.need.floor, observed_path_only: false },
-      { ...fixedResult(capable, measured, item), floor: input.need.floor, observed_path_only: false },
-      { ...fixedResult(rotate, measured, item), floor: input.need.floor, observed_path_only: false },
+      { ...fixedResult(economy, measured, item, select), floor: input.need.floor, observed_path_only: false },
+      { ...fixedResult(capable, measured, item, select), floor: input.need.floor, observed_path_only: false },
+      { ...(rotate ? { selected: rotate.key, effort: rotate.effort, blocked: false }
+        : { selected: null, effort: null, blocked: true }), floor: input.need.floor, observed_path_only: false },
     ]);
   }
   const names = ["base", "candidate", "fixed-economy", "fixed-capable", "rotation"];
@@ -236,33 +292,49 @@ function runSession(session: Session) {
   return { id: session.id, arms };
 }
 
-const parsedSessions = readSessions(args.input);
+export function runReplay(sessions: readonly Session[], replaySeed: number, select: ReplaySelector = selectRoutes) {
+  return sessions.map(session => runSession(session, replaySeed, select));
+}
+
 function percentile(samples: number[], fraction: number) {
   return Number(samples[Math.ceil(fraction * samples.length) - 1]!.toFixed(3));
 }
-const timings = [100, 1000].map(count => {
-  const { list: candidates, policy: largePolicy } = build(count);
-  const context = contextFor("edit", "Fix a typo");
-  const need = deriveCall(context);
-  const now = Date.UTC(2026, 0, 1);
-  const windows: QuotaWindow[] = [5, 24, 168].map(hours => ({
-    scope: { provider: "replay" }, fetchedAt: now, remaining: .6,
-    durationMs: hours * 3_600_000, resetsAt: now + hours * 3_600_000, exhausted: false,
-  }));
-  const input = { policy: largePolicy, candidates, context, need, tokenizer,
-    quota: (candidate: (typeof candidates)[number]) => quotaFor(windows,
-      { provider: candidate.model.provider, modelId: candidate.model.id }, now, largePolicy.providers.replay!) };
-  const measured = measureContext(input);
-  for (let i = 0; i < 10; i++) { measureContext(input); selectRoutes(input, measured); }
-  const preparation = Array.from({ length: 50 }, () => {
-    const start = performance.now(); measureContext(input); return performance.now() - start;
-  }).sort((a, b) => a - b);
-  const ranking = Array.from({ length: 50 }, () => {
-    const start = performance.now(); selectRoutes(input, measured); return performance.now() - start;
-  }).sort((a, b) => a - b);
-  return { candidates: count, preparation: { p50Ms: percentile(preparation, .5), p95Ms: percentile(preparation, .95) },
-    ranking: { p50Ms: percentile(ranking, .5), p95Ms: percentile(ranking, .95) } };
-});
 
-const sessions = parsedSessions.map(runSession);
-console.log(JSON.stringify({ seed, sessions, timings }));
+if (import.meta.main) {
+  const args = parseArgs({ options: {
+    mode: { type: "string", default: "replay" },
+    input: { type: "string" },
+    seed: { type: "string", default: "42" },
+  } }).values;
+  const inputPath = args.input;
+  const seed = Number(args.seed);
+  if (args.mode !== "replay" || !inputPath || !Number.isInteger(seed)) {
+    throw new Error("Use --mode replay, an input file, and an integer --seed. This benchmark never calls a provider.");
+  }
+  const parsedSessions = readSessions(inputPath);
+  const timings = [100, 1000].map(count => {
+    const { list: candidates, policy: largePolicy } = build(count);
+    const context = contextFor("edit", "Fix a typo");
+    const need = deriveCall(context);
+    const now = Date.UTC(2026, 0, 1);
+    const windows: QuotaWindow[] = [5, 24, 168].map(hours => ({
+      scope: { provider: "replay" }, fetchedAt: now, remaining: .6,
+      durationMs: hours * 3_600_000, resetsAt: now + hours * 3_600_000, exhausted: false,
+    }));
+    const input = { policy: largePolicy, candidates, context, need, tokenizer,
+      quota: (candidate: (typeof candidates)[number]) => quotaFor(windows,
+        { provider: candidate.model.provider, modelId: candidate.model.id }, now, largePolicy.providers.replay!) };
+    const measured = measureContext(input);
+    for (let i = 0; i < 10; i++) { measureContext(input); selectRoutes(input, measured); }
+    const preparation = Array.from({ length: 50 }, () => {
+      const start = performance.now(); measureContext(input); return performance.now() - start;
+    }).sort((a, b) => a - b);
+    const ranking = Array.from({ length: 50 }, () => {
+      const start = performance.now(); selectRoutes(input, measured); return performance.now() - start;
+    }).sort((a, b) => a - b);
+    return { candidates: count, preparation: { p50Ms: percentile(preparation, .5), p95Ms: percentile(preparation, .95) },
+      ranking: { p50Ms: percentile(ranking, .5), p95Ms: percentile(ranking, .95) } };
+  });
+  const sessions = runReplay(parsedSessions, seed);
+  console.log(JSON.stringify({ seed, sessions, timings }));
+}

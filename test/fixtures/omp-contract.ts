@@ -42,12 +42,14 @@ export function contract(dir: string, scenario = "continuity", allowed = [A, B],
   const sessions = new Map<string, { ctx: ExtensionContext; settings: Settings; busy: boolean }>();
   const handoff = scenario.startsWith("handoff-");
   const fault = ["quota", "mcp-quota", "partial", "transport-cut", "revoked", "auth-recovery", "account-cap", "forbidden", "server-no-retry"].includes(scenario);
-  const outcome = scenario === "outcome-repair" || scenario === "outcome-clean";
+  const outcome = scenario === "outcome-repair" || scenario === "outcome-clean" || scenario === "outcome-cross";
+  const outcomeCross = scenario === "outcome-cross";
   const failedCheck = scenario === "failed-check" || scenario === "environment-check";
   const repeated = scenario === "duplicate-check" || scenario === "persistent-check";
   const effectTool = failedCheck || repeated || outcome ? "check" : TOOL;
   const withTool = fault || failedCheck || outcome || scenario === "invalid-call" || scenario === "continuity" || scenario === "herdr";
   let requestsA = 0;
+  let outcomeSends = 0;
   let outcomeChecks = 0;
   // Custom API names, unlike model registries, are process-wide in OMP.
   const instance = crypto.randomUUID();
@@ -67,6 +69,7 @@ export function contract(dir: string, scenario = "continuity", allowed = [A, B],
               m.role === "assistant" ? m.content.filter(block => block.type === "toolCall") : []) });
           }
           const hit = provider === A ? ++requestsA : 0;
+          const send = outcomeCross ? ++outcomeSends : hit;
           const outcomeCall = (() => {
             if (!outcome) return undefined;
             const write1 = { type: "toolCall", id: "outcome-w1", name: "write", arguments: { path: "effect.txt", content: "v1\n" } } as const;
@@ -93,7 +96,7 @@ export function contract(dir: string, scenario = "continuity", allowed = [A, B],
               : scenario === "herdr" ? { html: '<form><p>Continue the contract?</p><label><input type="checkbox" name="confirm" checked> Continue</label></form>' } : {} } as const;
           const empty = message(model, { content: [] });
           void (async () => {
-            if (hit) await beforeSendA?.(hit);
+            if (send) await beforeSendA?.(send);
             if (handoff && provider === B) {
               await options?.onPayload?.({ fixture: true }, model, options.signal);
               trace({ event: "physical-dispatch", provider });
@@ -155,7 +158,7 @@ export function contract(dir: string, scenario = "continuity", allowed = [A, B],
       loadMode: "essential", approval: "read",
       async execute(id) {
         trace({ event: "effect", id });
-        if (scenario === "outcome-repair") {
+        if (scenario === "outcome-repair" || outcomeCross) {
           outcomeChecks++;
           if (outcomeChecks === 1) throw new Error("AssertionError: expected 2 got 1");
           return { content: [{ type: "text", text: "All checks passed" }], details: {} };

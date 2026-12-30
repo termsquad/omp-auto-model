@@ -1,7 +1,29 @@
-import { expect, test } from "bun:test";
+import { expect, spyOn, test } from "bun:test";
+import { existsSync, mkdirSync, rmSync, writeFileSync } from "node:fs";
+import { dirname, join } from "node:path";
 import { cfgPrewalkAuto } from "@oh-my-pi/pi-coding-agent/session/settings";
+import { PolicyStore } from "../../src/runtime/policy-store";
+import { inspectFixture } from "../fixtures/cli-contract";
 import { A, ALIAS, B } from "../fixtures/omp-contract";
 import { sdk } from "../fixtures/sdk-contract";
+
+test("failed inspection setup removes partial fixture files without masking the error", () => {
+  const failure = new Error("Inspection fixture setup failed");
+  let fixtureDir: string | undefined;
+  const save = spyOn(PolicyStore.prototype, "save").mockImplementation(function (this: PolicyStore) {
+    fixtureDir = dirname(dirname(this.directory));
+    mkdirSync(this.directory, { recursive: true });
+    writeFileSync(join(this.directory, "partial"), "fixture");
+    throw failure;
+  });
+  try {
+    expect(() => inspectFixture()).toThrow(failure);
+    expect(fixtureDir && existsSync(fixtureDir)).toBe(false);
+  } finally {
+    save.mockRestore();
+    if (fixtureDir) rmSync(fixtureDir, { recursive: true, force: true });
+  }
+});
 
 test("launcher routes each inference, then releases the same conversation to a manual choice", async () => {
   const { trace, sessionId, hostErrors } = await sdk("continuity", {

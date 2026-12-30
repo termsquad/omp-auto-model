@@ -13,8 +13,8 @@ export interface QuotaWindow {
   used?: number;
   limit?: number;
   /** Resolved window identity from the report, kept in memory for aggregation. */
-  windowId?: string;
-  /** Same-timestamp readings disagreed; keep conservative admission but no delta. */
+  windowId?: string | number;
+  /** Reading is ambiguous (contradictory or simultaneous disagreement); keep admission, no delta. */
   conflicting?: boolean;
 }
 export interface QuotaDecision {
@@ -60,7 +60,13 @@ export function normalizeQuota(reports: readonly UsageReport[], now: number): Qu
       const validWindow = (durationMs === undefined || (Number.isFinite(durationMs) && durationMs > 0)) &&
         (resetsAt === undefined || (Number.isFinite(resetsAt) && resetsAt >= 0));
       const amountReading = limit.amount ? amountOf(limit.amount) : undefined;
-      const measured = limit.status === "exhausted" ? { ...(amountReading ?? {}), remaining: 0 } : amountReading;
+      const exhaustedStatus = limit.status === "exhausted";
+      // A provider can report exhausted while still exposing positive
+      // counters. Keep the conservative zero balance, but suppress the
+      // contradictory counters and mark the reading ambiguous.
+      const contradictoryExhausted = exhaustedStatus && amountReading?.remaining !== undefined &&
+        amountReading.remaining > 0;
+      const measured = exhaustedStatus ? { ...(amountReading ?? {}), remaining: 0 } : amountReading;
       // Keep unverifiable windows in scope. An undated sample cannot
       // supersede a dated exhaustion or be superseded by a positive balance.
       const reading = dated && validWindow && (limit.status !== "unknown" || measured?.remaining === 0) ? measured : undefined;
@@ -68,9 +74,9 @@ export function normalizeQuota(reports: readonly UsageReport[], now: number): Qu
       const resetKind: QuotaWindow["resetKind"] = typeof limit.window?.resetLabel === "string" && limit.window.resetLabel.trim().length > 0
         ? "incremental" : "unspecified";
       const rawWindowId = scope.windowId ?? limit.window?.id ?? durationMs ?? limit.id;
-      const windowId = rawWindowId === undefined ? undefined : String(rawWindowId);
-      // Preserve the original type in the key so a numeric duration cannot
-      // collide with an explicit string window id.
+      const windowId = rawWindowId;
+      // Preserve the original type in the key and in the returned window so a
+      // numeric duration cannot collide with an explicit string window id.
       const key = JSON.stringify([scope.provider, scope.orgId, scope.projectId,
         scope.accountId, scope.modelId, scope.tier, scope.sharedGroup, rawWindowId, limit.amount?.unit, dated]);
       const readings = remaining === undefined ? unknown : groups;
@@ -83,13 +89,16 @@ export function normalizeQuota(reports: readonly UsageReport[], now: number): Qu
         resetsAt: resetsAtValue, durationMs: durationValue,
         ...(typeof limit.amount?.unit === "string" ? { unit: limit.amount.unit } : {}),
         resetKind: previous && previous.fetchedAt === fetchedAt && previous.resetKind === "incremental" ? "incremental" : resetKind,
-        ...(reading?.used !== undefined ? { used: reading.used } : {}),
-        ...(reading?.limit !== undefined ? { limit: reading.limit } : {}), windowId,
+        ...(!contradictoryExhausted && reading?.used !== undefined ? { used: reading.used } : {}),
+        ...(!contradictoryExhausted && reading?.limit !== undefined ? { limit: reading.limit } : {}),
+        windowId,
+        ...(contradictoryExhausted ? { conflicting: true } : {}),
       };
       if (previous && previous.fetchedAt > fetchedAt) continue;
       if (previous && previous.fetchedAt === fetchedAt) {
-        const conflict = previous.remaining !== remaining ||
-          previous.used !== incoming.used || previous.limit !== incoming.limit ||
+        const conflict = previous.conflicting === true || incoming.conflicting === true ||
+          previous.exhausted !== incoming.exhausted || previous.resetKind !== resetKind ||
+          previous.remaining !== remaining || previous.used !== incoming.used || previous.limit !== incoming.limit ||
           previous.resetsAt !== incoming.resetsAt || previous.durationMs !== incoming.durationMs;
         if (conflict) {
           // Keep the more conservative balance, but mark the simultaneous
@@ -115,7 +124,16 @@ export function normalizeQuota(reports: readonly UsageReport[], now: number): Qu
   // Never replace a measured zero with a reading that would allow soft mode.
   for (const [key, missing] of unknown) {
     const known = groups.get(key);
-    if (!known || (!known.exhausted && missing.fetchedAt >= known.fetchedAt)) groups.set(key, missing);
+    if (!known) {
+      groups.set(key, missing);
+      continue;
+    }
+    if (missing.fetchedAt < known.fetchedAt) continue;
+    if (known.exhausted) {
+      if (missing.fetchedAt === known.fetchedAt) groups.set(key, { ...known, conflicting: true });
+      continue;
+    }
+    groups.set(key, missing.fetchedAt === known.fetchedAt ? { ...missing, conflicting: true } : missing);
   }
   return [...groups.values()];
 }

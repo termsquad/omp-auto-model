@@ -50,8 +50,8 @@ interface AuthorRecord {
   modelKey: string;
   effort: string;
   tier: number;
-  pairs: readonly { id: string; name: string }[];
-  pairSignature: string;
+  toolNames: readonly string[];
+  ambiguous: boolean;
   assistant: AssistantMessage;
   consumed: boolean;
 }
@@ -66,13 +66,13 @@ interface ToolDescriptor {
   assistant: AssistantMessage;
   batchKey: string;
   pairKey: string;
-  pairSignature: string;
   id: string;
   name: string;
   isError: boolean;
   mutation: boolean;
   check?: CheckResult;
   invocation?: "invocation_error" | "loop";
+  duplicate: boolean;
   used: boolean;
 }
 
@@ -126,12 +126,49 @@ const mutationTools = /^(?:write|edit|patch|apply_patch)$/;
 const checkTools = /^(?:test|check|verify)$/;
 const readTools = /^(?:read|grep|find|glob)$/;
 const nonCapability = /(?:\bpermission denied\b|\bnot permitted\b|\bunauthorized\b|\bforbidden\b|\b401\b|\b402\b|\b429\b|\brate limit\b|\bquota\b|\btimed? ?out\b|\btimeout\b|\bECONN(?:REFUSED|RESET)\b|\bENOTFOUND\b|\bnetwork\b|\babort(?:ed)?\b|\bcancel(?:ed|led)?\b|\bMCP\b|\bunavailable\b)/i;
-const skippedCheck = /\b(?:0 (?:tests?|checks?|assertions?)|no tests?(?: (?:ran|found|executed))?|\b\d+ skipped\b|\bskipped\b)/i;
-const verificationEvidence = /(?:AssertionError\b|ERR_ASSERTION\b|error TS\d+:|FAIL\s+\S+|tests?\s+failed|checks?\s+failed|compilation\s+failed|build\s+failed|type\s+error|SyntaxError\b|ReferenceError\b|TypeError\b|Expected\b[\s\S]*\b(?:received|got|actual|to be|to equal|to contain|to throw)|✗|not ok\s+\d+)/i;
+const noTests = /\b(?:0\s+(?:tests?|checks?|assertions?)\b|no\s+tests?(?:\s+(?:ran|found|executed))?\b)/i;
+const verificationEvidence = /(?:AssertionError\b|ERR_ASSERTION\b|error TS\d+:|FAIL\s+\S+|tests?\s+failed|checks?\s+failed|compilation\s+failed|build\s+failed|type\s+error|SyntaxError\b|ReferenceError\b|TypeError\b|Expected\b[\s\S]*\b(?:received|got|actual|to be|to equal|to contain|to throw)|✗|not ok\s+\d+|\b[1-9]\d*\s+(?:failed|fail(?:ures?)?)\b|\b(?:failed|fail(?:ures?)?)\s*[:=]?\s*[1-9]\d*\b)/i;
 const disallowedFlag = (token: string) => token === "--help" || token === "-h" || token === "--version" ||
-  token.startsWith("--list") || token === "--co" || token === "--collect-only" || token === "--dry-run" ||
+  token.startsWith("--list") || token === "-list" || token.startsWith("-list=") || token === "-V" ||
+  token === "--co" || token === "--collect-only" || token === "--dry-run" ||
   token.startsWith("--watch") || token === "--passWithNoTests" || token === "--no-run" ||
   token === "--showConfig" || token === "--show-config" || token.startsWith("--skip");
+
+function stripZeroSummaries(text: string): string {
+  return text
+    .replace(/\b(?:0|none|no)\s+(?:skipped|failed|fail(?:ures?)?|errors?)\b/gi, " ")
+    .replace(/\b(?:skipped|failed|fail(?:ures?)?|errors?)\s*[:=]\s*(?:0|none)\b/gi, " ");
+}
+
+function toolCallsOf(message: AssistantMessage): { id?: string; name?: string }[] {
+  return message.content.filter(block => block.type === "toolCall")
+    .map(block => ({ id: block.id, name: block.name }));
+}
+
+function equivalentAssistant(delivered: AssistantMessage, observed: AssistantMessage): boolean {
+  if (delivered === observed) return true;
+  if (delivered.role !== observed.role || delivered.provider !== observed.provider ||
+      delivered.api !== observed.api || delivered.model !== observed.model ||
+      delivered.stopReason !== observed.stopReason || delivered.timestamp !== observed.timestamp) return false;
+  if (delivered.usage.input !== observed.usage.input || delivered.usage.output !== observed.usage.output ||
+      delivered.usage.cacheRead !== observed.usage.cacheRead || delivered.usage.cacheWrite !== observed.usage.cacheWrite ||
+      delivered.usage.totalTokens !== observed.usage.totalTokens) return false;
+  const deliveredCalls = toolCallsOf(delivered);
+  const observedCalls = toolCallsOf(observed);
+  if (deliveredCalls.length !== observedCalls.length ||
+      deliveredCalls.some((call, index) => call.name !== observedCalls[index]!.name)) return false;
+  const deliveredContent = delivered.content.filter(block => block.type !== "toolCall");
+  const observedContent = observed.content.filter(block => block.type !== "toolCall");
+  if (deliveredContent.length !== observedContent.length) return false;
+  for (let index = 0; index < deliveredContent.length; index++) {
+    const left = deliveredContent[index]!;
+    const right = observedContent[index]!;
+    if (left.type !== right.type) return false;
+    if (left.type === "text" && right.type === "text" && left.text !== right.text) return false;
+    if (left.type === "thinking" && right.type === "thinking" && left.thinking !== right.thinking) return false;
+  }
+  return true;
+}
 
 function sha256(value: string): string {
   return new Bun.CryptoHasher("sha256").update(value).digest("hex");
@@ -148,8 +185,14 @@ function assistantPairs(message: AssistantMessage): { id: string; name: string }
   return pairs;
 }
 
-function pairsSignature(pairs: readonly { id: string; name: string }[]): string {
-  return JSON.stringify(pairs.map(pair => [pair.id, pair.name]));
+function invocationKind(toolName: string, content: ToolResultMessage["content"], isError: boolean):
+  ToolDescriptor["invocation"] {
+  if (!isError) return;
+  const text = content.filter(part => part.type === "text").map(part => part.text).join("\n");
+  const failure = toolFailure({ content, toolName });
+  if (text.toLowerCase().includes("auto skipped a repeated tool call")) return "loop";
+  if (!readTools.test(toolName) && !nonCapability.test(text) && !toolName.startsWith("mcp") &&
+      failure === "invocation") return "invocation_error";
 }
 
 function simpleCheckSignature(toolName: string, args: Record<string, unknown>, details?: unknown): string | undefined {
@@ -191,21 +234,27 @@ function detailFlags(details: unknown): { incomplete: boolean; exitCode?: number
 
 function checkOutcome(toolName: string, content: ToolResultMessage["content"], isError: boolean,
   details: unknown): "pass" | "fail" | "unknown" {
-  const text = content.filter(part => part.type === "text").map(part => part.text).join("\n");
+  const raw = content.filter(part => part.type === "text").map(part => part.text).join("\n");
+  const text = stripZeroSummaries(raw);
   const failure = toolFailure({ content, toolName });
   const flags = detailFlags(details);
+  const cleaned = stripZeroSummaries(raw);
+  const skipped = noTests.test(raw) || /\bskipped\b/i.test(cleaned);
+  const failed = /\b(?:[1-9]\d*\s+(?:failed|fail(?:ures?)?)|(?:failed|fail(?:ures?)?)\s*[:=]?\s*[1-9]\d*|tests?\s+failed|checks?\s+failed|FAIL\s+\S+)\b/i.test(cleaned);
   if (toolName === "bash") {
     if (!flags.incomplete && !flags.service && (flags.exitCode === undefined || flags.exitCode === 0) && !isError) {
-      return flags.native && !skippedCheck.test(text) ? "pass" : "unknown";
+      if (!flags.native || skipped) return "unknown";
+      return failed && verificationEvidence.test(text) ? "fail" : "pass";
     }
     if (!flags.incomplete && !flags.service && isError && !nonCapability.test(text) &&
-        failure === "verification" && verificationEvidence.test(text)) return "fail";
+        (failure === "verification" || failed) && verificationEvidence.test(text)) return "fail";
     return "unknown";
   }
   if (flags.incomplete || flags.service) return "unknown";
   if (!isError) {
     if (flags.exitCode !== undefined && flags.exitCode !== 0) return "unknown";
-    return skippedCheck.test(text) ? "unknown" : "pass";
+    if (skipped) return "unknown";
+    return failed && verificationEvidence.test(text) ? "fail" : "pass";
   }
   return !nonCapability.test(text) && failure === "verification" && verificationEvidence.test(text) ? "fail" : "unknown";
 }
@@ -213,7 +262,7 @@ function checkOutcome(toolName: string, content: ToolResultMessage["content"], i
 export class OutcomeTracker {
   #host: OutcomeHost;
   #authorsByMessage = new WeakMap<AssistantMessage, AuthorRecord>();
-  #authorsByPairs: AuthorRecord[] = [];
+  #activeAuthors = new Map<string, AuthorRecord>();
   #descriptorsByMessage = new WeakMap<AssistantMessage, Map<string, ToolDescriptor>>();
   #pendingDescriptors: ToolDescriptor[] = [];
   #tasks = new Map<string, TaskTracking>();
@@ -231,6 +280,13 @@ export class OutcomeTracker {
   }
 
   #taskFor(taskId: string, generation: number, sessionId: string): TaskTracking {
+    const existing = this.#tasks.get(taskId);
+    if (existing && (existing.generation !== generation || existing.sessionId !== sessionId)) {
+      this.#tasks.delete(taskId);
+      this.#preferences.delete(taskId);
+      this.#votes.delete(taskId);
+      if (this.#lastClosed?.taskId === taskId) this.#lastClosed = undefined;
+    }
     let task = this.#tasks.get(taskId);
     if (!task) {
       task = { taskId, generation, sessionId, mutations: new Map(), closed: false };
@@ -240,20 +296,33 @@ export class OutcomeTracker {
   }
 
   #registerAuthor(info: DeliveredCall): void {
+    const calls = toolCallsOf(info.assistant);
+    const previous = this.#activeAuthors.get(info.session.sessionId);
+    if (!calls.length) {
+      if (previous) previous.consumed = true;
+      this.#activeAuthors.delete(info.session.sessionId);
+      return;
+    }
+    if (previous && !previous.consumed) {
+      previous.consumed = true;
+      this.#expireMessage(previous.assistant, previous.callId);
+      if (previous.toolNames.some(name => mutationTools.test(name))) this.#invalidateTaskById(previous.taskId);
+    }
     const pairs = assistantPairs(info.assistant);
-    if (!pairs?.length) return;
     const record: AuthorRecord = {
       sessionId: info.session.sessionId, taskId: info.taskId, callId: info.callId,
       generation: info.generation, sequence: info.sequence, modelKey: info.modelKey,
-      effort: info.effort, tier: info.tier, pairs, pairSignature: pairsSignature(pairs),
-      assistant: info.assistant, consumed: false,
+      effort: info.effort, tier: info.tier, toolNames: calls.map(call => call.name ?? ""),
+      ambiguous: !pairs, assistant: info.assistant, consumed: false,
     };
     this.#authorsByMessage.set(info.assistant, record);
-    this.#authorsByPairs.push(record);
-    if (this.#authorsByPairs.length > 16) this.#authorsByPairs.shift();
+    this.#activeAuthors.set(info.session.sessionId, record);
   }
 
   deliver(info: DeliveredCall): void {
+    const active = this.#host.active(info.session);
+    if (!active || active.taskId !== info.taskId || active.generation !== info.generation) return;
+    if (this.#lastClosed && this.#lastClosed.generation !== info.generation) this.#lastClosed = undefined;
     const now = Date.now();
     const task = this.#taskFor(info.taskId, info.generation, info.session.sessionId);
     task.closed = false;
@@ -290,28 +359,23 @@ export class OutcomeTracker {
   }
 
   observeTool(session: AgentSession, ctx: AfterToolCallContext, override: AfterToolCallResult | void): void {
-    if (!this.#host.active(session)) return;
+    const active = this.#host.active(session);
+    if (!active) return;
     const toolName = ctx.toolCall.name;
     const id = ctx.toolCall.id;
     const isError = override?.isError ?? ctx.isError;
     const content = (override?.content ?? ctx.result.content) as unknown as ToolResultMessage["content"];
     const details = override?.details ?? ctx.result.details;
-    const text = content.filter(part => part.type === "text").map(part => part.text).join("\n");
-    const failure = toolFailure({ content, toolName });
-    const pairs = assistantPairs(ctx.assistantMessage);
-    const author = pairs ? this.#authorsByMessage.get(ctx.assistantMessage) ??
-      this.#findAuthor(session, ctx.assistantMessage, pairs) : undefined;
+    const author = this.#findAuthor(session, ctx.assistantMessage);
+    if (author && (author.taskId !== active.taskId || author.generation !== active.generation ||
+        author.sessionId !== session.sessionId)) return;
     const descriptor: ToolDescriptor = {
       assistant: ctx.assistantMessage, batchKey: author?.callId ?? "", pairKey: pairKey(id, toolName),
-      pairSignature: pairs ? pairsSignature(pairs) : "", id, name: toolName, isError,
-      mutation: mutationTools.test(toolName) && !isError, used: false,
+      id, name: toolName, isError, mutation: mutationTools.test(toolName) && !isError,
+      duplicate: false, used: false,
     };
-    if (isError) {
-      const lowered = text.toLowerCase();
-      if (lowered.includes("auto skipped a repeated tool call")) descriptor.invocation = "loop";
-      else if (!readTools.test(toolName) && !nonCapability.test(text) && !toolName.startsWith("mcp") &&
-        failure === "invocation") descriptor.invocation = "invocation_error";
-    }
+    const invocation = invocationKind(toolName, content, isError);
+    if (invocation) descriptor.invocation = invocation;
     const signature = simpleCheckSignature(toolName, ctx.args, details);
     if (signature) {
       descriptor.check = {
@@ -324,27 +388,55 @@ export class OutcomeTracker {
       map = new Map();
       this.#descriptorsByMessage.set(ctx.assistantMessage, map);
     }
+    const existing = map.get(descriptor.pairKey);
+    if (existing) {
+      existing.duplicate = true;
+      descriptor.duplicate = true;
+      return;
+    }
     map.set(descriptor.pairKey, descriptor);
     this.#pendingDescriptors.push(descriptor);
     if (this.#pendingDescriptors.length > 64) this.#pendingDescriptors.shift();
   }
 
-  #findAuthor(session: AgentSession, message: AssistantMessage, pairs: readonly { id: string; name: string }[]): AuthorRecord | undefined {
+  #findAuthor(session: AgentSession, message: AssistantMessage): AuthorRecord | undefined {
     const direct = this.#authorsByMessage.get(message);
-    if (direct && !direct.consumed && direct.sessionId === session.sessionId) return direct;
-    const signature = pairsSignature(pairs);
-    const matches = this.#authorsByPairs.filter(record => !record.consumed &&
-      record.sessionId === session.sessionId && record.pairSignature === signature);
-    return matches.length === 1 ? matches[0] : undefined;
+    if (direct) return !direct.consumed && direct.sessionId === session.sessionId ? direct : undefined;
+    const active = this.#activeAuthors.get(session.sessionId);
+    if (!active || active.consumed || active.sessionId !== session.sessionId) return undefined;
+    return equivalentAssistant(active.assistant, message) ? active : undefined;
   }
 
-  #findDescriptor(author: AuthorRecord, message: AssistantMessage, id: string, name: string): ToolDescriptor | undefined {
+  #findDescriptor(author: AuthorRecord, message: AssistantMessage, id: string, name: string):
+    { descriptor?: ToolDescriptor; duplicate: boolean } {
     const direct = this.#descriptorsByMessage.get(message)?.get(pairKey(id, name));
-    if (direct && !direct.used && direct.batchKey === author.callId) return direct;
-    const matches = this.#pendingDescriptors.filter(descriptor => !descriptor.used &&
-      descriptor.batchKey === author.callId && descriptor.id === id && descriptor.name === name &&
-      descriptor.pairSignature === author.pairSignature);
-    return matches.length === 1 ? matches[0] : undefined;
+    if (direct) {
+      if (direct.duplicate) return { duplicate: true };
+      if (direct.used) return { duplicate: false };
+      if (direct.batchKey === "") {
+        if (direct.assistant !== message || author.ambiguous) return { duplicate: true };
+        direct.batchKey = author.callId;
+        return { descriptor: direct, duplicate: false };
+      }
+      if (direct.batchKey === author.callId) return { descriptor: direct, duplicate: false };
+      return { duplicate: true };
+    }
+    const matches = this.#pendingDescriptors.filter(descriptor => {
+      if (descriptor.used || descriptor.id !== id || descriptor.name !== name) return false;
+      if (descriptor.assistant === message) {
+        return descriptor.batchKey === "" || descriptor.batchKey === author.callId;
+      }
+      return descriptor.batchKey === author.callId && equivalentAssistant(descriptor.assistant, message);
+    });
+    if (matches.length > 1) return { duplicate: true };
+    const match = matches[0];
+    if (!match) return { duplicate: false };
+    if (match.duplicate) return { duplicate: true };
+    if (match.batchKey === "") {
+      if (match.assistant !== message || author.ambiguous) return { duplicate: true };
+      match.batchKey = author.callId;
+    }
+    return { descriptor: match, duplicate: false };
   }
 
   #expireMessage(message: AssistantMessage, batchKey?: string): void {
@@ -355,6 +447,13 @@ export class OutcomeTracker {
       if (expired) descriptor.used = true;
       return !expired;
     });
+  }
+
+  #invalidateTaskById(taskId: string): void {
+    const task = this.#tasks.get(taskId);
+    if (!task) return;
+    this.#invalidateTask(task);
+    task.mutations.clear();
   }
 
   #invalidateTask(task: TaskTracking, clearRepair = true): void {
@@ -374,52 +473,83 @@ export class OutcomeTracker {
   }
 
   #syntheticDescriptor(message: AssistantMessage, pair: { id: string; name: string },
-    result: ToolResultMessage, pairSignature: string, batchKey: string): ToolDescriptor | undefined {
-    if (!result.isError) return;
-    const content = result.content;
-    const text = content.filter(part => part.type === "text").map(part => part.text).join("\n");
-    const failure = toolFailure({ content, toolName: pair.name });
-    let invocation: ToolDescriptor["invocation"];
-    if (text.toLowerCase().includes("auto skipped a repeated tool call")) invocation = "loop";
-    else if (!readTools.test(pair.name) && !nonCapability.test(text) && !pair.name.startsWith("mcp") &&
-      failure === "invocation") invocation = "invocation_error";
+    result: ToolResultMessage, batchKey: string): ToolDescriptor | undefined {
+    const invocation = invocationKind(pair.name, result.content, result.isError);
     if (!invocation) return;
     return {
-      assistant: message, batchKey, pairKey: pairKey(pair.id, pair.name), pairSignature, id: pair.id, name: pair.name,
-      isError: true, mutation: false, invocation, used: false,
+      assistant: message, batchKey, pairKey: pairKey(pair.id, pair.name), id: pair.id, name: pair.name,
+      isError: true, mutation: false, invocation, duplicate: false, used: false,
     };
   }
 
   turnEnd(session: AgentSession, event: TurnEndEvent): void {
     if (event.message.role !== "assistant") return;
     const message = event.message;
+    const calls = toolCallsOf(message);
+    const author = this.#findAuthor(session, message);
     if (message.stopReason === "aborted" || message.stopReason === "error") {
-      this.#expireMessage(message);
+      if (author) {
+        author.consumed = true;
+        if (this.#activeAuthors.get(session.sessionId) === author) this.#activeAuthors.delete(session.sessionId);
+        const active = this.#host.active(session);
+        if (calls.some(call => mutationTools.test(call.name ?? "")) && active && active.taskId === author.taskId &&
+            active.generation === author.generation && author.sessionId === session.sessionId) {
+          this.#invalidateTaskById(author.taskId);
+        }
+        this.#expireMessage(message, author.callId);
+        this.#expireMessage(author.assistant, author.callId);
+      } else {
+        this.#expireMessage(message);
+      }
       return;
     }
     const pairs = assistantPairs(message);
-    if (!pairs?.length) {
+    if (!pairs) {
+      if (calls.length) {
+        if (author) {
+          author.consumed = true;
+          if (this.#activeAuthors.get(session.sessionId) === author) this.#activeAuthors.delete(session.sessionId);
+          const active = this.#host.active(session);
+          if (active && active.taskId === author.taskId && active.generation === author.generation &&
+              author.sessionId === session.sessionId) this.#invalidateTaskById(author.taskId);
+          this.#expireMessage(message, author.callId);
+          this.#expireMessage(author.assistant, author.callId);
+        } else {
+          this.#expireMessage(message);
+        }
+        return;
+      }
       this.#expireMessage(message);
       return;
     }
-    const author = this.#findAuthor(session, message, pairs);
+    if (!pairs.length) {
+      this.#expireMessage(message);
+      return;
+    }
     if (!author) {
       this.#expireMessage(message);
       return;
     }
     author.consumed = true;
+    if (this.#activeAuthors.get(session.sessionId) === author) this.#activeAuthors.delete(session.sessionId);
     const expire = () => {
       this.#expireMessage(message, author.callId);
       this.#expireMessage(author.assistant, author.callId);
     };
     const active = this.#host.active(session);
-    if (!active || active.taskId !== author.taskId || active.generation !== author.generation) {
+    if (!active || active.taskId !== author.taskId || active.generation !== author.generation ||
+        author.sessionId !== session.sessionId) {
+      expire();
+      return;
+    }
+    if (author.ambiguous) {
+      this.#invalidateTaskById(author.taskId);
       expire();
       return;
     }
     const task = this.#tasks.get(author.taskId);
-    const incomplete = () => {
-      if (task && pairs.some(pair => mutationTools.test(pair.name))) {
+    const incomplete = (duplicateIds = false) => {
+      if (task && (duplicateIds || pairs.some(pair => mutationTools.test(pair.name)))) {
         this.#invalidateTask(task);
         task.mutations.clear();
       }
@@ -437,11 +567,17 @@ export class OutcomeTracker {
     for (const pair of pairs) {
       const result = resultsByKey.get(pairKey(pair.id, pair.name));
       if (!result) { incomplete(); return; }
-      let descriptor = this.#findDescriptor(author, message, pair.id, pair.name);
-      if (!descriptor) descriptor = this.#syntheticDescriptor(message, pair, result, author.pairSignature, author.callId);
+      const lookup = this.#findDescriptor(author, message, pair.id, pair.name);
+      if (lookup.duplicate) { incomplete(true); return; }
+      const descriptor = lookup.descriptor ?? this.#syntheticDescriptor(message, pair, result, author.callId);
       if (!descriptor || descriptor.isError !== result.isError) { incomplete(); return; }
+      if (descriptor.invocation !== invocationKind(pair.name, result.content, result.isError)) {
+        incomplete();
+        return;
+      }
       if (descriptor.check) {
         const outcome = checkOutcome(pair.name, result.content, result.isError, result.details);
+        if (descriptor.check.outcome !== outcome) { incomplete(); return; }
         descriptor.check = { ...descriptor.check, outcome };
       }
       batch.push(descriptor);
@@ -480,12 +616,16 @@ export class OutcomeTracker {
     }
     const mutation = [...task.mutations.values()][0]!;
     const pending = task.pendingRepair;
-    if (descriptor.check.outcome === "pass") {
-      if (pending && pending.failedSignature !== descriptor.check.signature) {
-        // An unrelated green check must not consume the correction author
-        // before the failed check is repeated.
-        return;
+    if (pending && pending.failedSignature !== descriptor.check.signature) {
+      // An unrelated verification result must not consume the correction
+      // author before the failed check is repeated.
+      if (descriptor.check.outcome === "fail") {
+        this.#host.emit([this.#signal(mutation.callId, "check_fail", "fail", now, { author: mutation.callId })]);
+        task.cleanCandidate = undefined;
       }
+      return;
+    }
+    if (descriptor.check.outcome === "pass") {
       task.mutations.clear();
       this.#host.emit([this.#signal(mutation.callId, "check_pass", "pass", now, { author: mutation.callId })]);
       let repaired = false;
@@ -531,9 +671,10 @@ export class OutcomeTracker {
 
   agentEnd(session: AgentSession, interrupted = false): void {
     const active = this.#host.active(session);
+    if (this.#lastClosed && active && this.#lastClosed.generation !== active.generation) this.#lastClosed = undefined;
     if (active) {
       const task = this.#tasks.get(active.taskId);
-      if (task) {
+      if (task && task.generation === active.generation && task.sessionId === session.sessionId) {
         if (interrupted) {
           this.#invalidateTask(task);
         } else {
@@ -554,7 +695,7 @@ export class OutcomeTracker {
       }
     }
     this.#authorsByMessage = new WeakMap();
-    this.#authorsByPairs = [];
+    this.#activeAuthors.clear();
     this.#descriptorsByMessage = new WeakMap();
     this.#pendingDescriptors = [];
   }
@@ -564,9 +705,6 @@ export class OutcomeTracker {
     if (task) {
       task.closed = false;
       task.cleanCandidate = undefined;
-      task.lastVerified = undefined;
-      task.pendingRepair = undefined;
-      task.mutations.clear();
     }
     if (this.#lastClosed?.taskId === taskId) this.#lastClosed = undefined;
     try {
@@ -582,7 +720,7 @@ export class OutcomeTracker {
 
   compact(): void {
     this.#authorsByMessage = new WeakMap();
-    this.#authorsByPairs = [];
+    this.#activeAuthors.clear();
     this.#descriptorsByMessage = new WeakMap();
     this.#pendingDescriptors = [];
   }
@@ -620,7 +758,7 @@ export class OutcomeTracker {
     }
     const now = Date.now();
     if (action === "solved" || action === "failed") {
-      const signal = this.#signal(closed.lastCallId, action, action, now, { rating: action, author: closed.lastCallId });
+      const signal = this.#signal(closed.lastCallId, action, action, now, { rating: action });
       const deletes = votes.rating ? [{ callId: votes.rating.callId, kind: votes.rating.kind }] : [];
       if (!this.#host.commitFeedback({ deleteSignals: deletes, signals: [signal], rating: action })) return failure;
       votes.rating = { callId: closed.lastCallId, kind: action };

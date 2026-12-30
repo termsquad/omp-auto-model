@@ -285,6 +285,8 @@ test("quota windows preserve units, reset kind and coherent used/limit while kee
   }] }], now);
   expect(collision).toHaveLength(2);
   expect(collision.map(window => window.remaining).sort()).toEqual([.2, .8]);
+  expect(collision.find(window => window.remaining === .8)!.windowId).toBe("3600000");
+  expect(collision.find(window => window.remaining === .2)!.windowId).toBe(3_600_000);
 
   const conflict = normalizeQuota([{ provider: A, fetchedAt: now, limits: [{
     id: "a", label: "A", scope: { provider: A, windowId: "same" },
@@ -299,6 +301,53 @@ test("quota windows preserve units, reset kind and coherent used/limit while kee
   expect(conflict[0]).toMatchObject({ remaining: .4, conflicting: true });
   expect(conflict[0]!.used).toBeUndefined();
   expect(conflict[0]!.limit).toBeUndefined();
+});
+
+test("quota normalization marks contradictory exhaustion and equal-timestamp ambiguity", () => {
+  const now = Date.UTC(2026, 0, 5);
+  const window = { id: "plan", label: "Plan", durationMs: 3_600_000, resetsAt: now + 3_600_000 };
+  const base: UsageLimit = {
+    id: "plan", label: "Plan", scope: { provider: A }, window,
+    amount: { unit: "percent", remainingFraction: .6, used: 40, limit: 100 },
+    status: "ok",
+  };
+  const contradictory = normalizeQuota([{ provider: A, fetchedAt: now, limits: [{ ...base, status: "exhausted" }] }], now);
+  expect(contradictory).toHaveLength(1);
+  expect(contradictory[0]).toMatchObject({ remaining: 0, exhausted: true, conflicting: true });
+  expect(contradictory[0]!.used).toBeUndefined();
+  expect(contradictory[0]!.limit).toBeUndefined();
+  expect(quotaFor(contradictory, { provider: A, modelId: "shared" }, now,
+    { reservePct: 0, reserveMode: "strict" })).toMatchObject({ mode: "exhausted", admitted: false });
+
+  const consistent = normalizeQuota([{ provider: A, fetchedAt: now, limits: [{ ...base,
+    amount: { unit: "percent", remainingFraction: 0, used: 100, limit: 100 }, status: "exhausted" }] }], now);
+  expect(consistent[0]).toMatchObject({ remaining: 0, exhausted: true, used: 100, limit: 100 });
+  expect(consistent[0]!.conflicting).toBeUndefined();
+
+  const known: UsageReport = { provider: A, fetchedAt: now, limits: [base] };
+  const missing: UsageReport = { provider: A, fetchedAt: now, limits: [{ ...base,
+    amount: { unit: "percent" }, status: "unknown" }] };
+  for (const reports of [[known, missing], [missing, known]]) {
+    const ambiguous = normalizeQuota(reports, now);
+    expect(ambiguous).toHaveLength(1);
+    expect(ambiguous[0]).toMatchObject({ remaining: undefined, conflicting: true });
+  }
+  const zero: UsageReport = { provider: A, fetchedAt: now, limits: [{ ...base,
+    amount: { unit: "percent", remainingFraction: 0 }, status: "ok" }] };
+  for (const reports of [[zero, missing], [missing, zero]]) {
+    expect(normalizeQuota(reports, now)[0]).toMatchObject({ remaining: 0, exhausted: true, conflicting: true });
+  }
+
+  const equalA = normalizeQuota([{ provider: A, fetchedAt: now, limits: [
+    { ...base, id: "a", label: "A", scope: { provider: A, windowId: "same" }, window: { ...window, id: "same" },
+      amount: { unit: "percent", remainingFraction: .8, used: 20, limit: 100 } },
+    { ...base, id: "b", label: "B", scope: { provider: A, windowId: "same" }, window: { ...window, id: "same" },
+      amount: { unit: "percent", remainingFraction: .8, used: 20, limit: 100 }, status: "exhausted" },
+  ] }], now);
+  expect(equalA).toHaveLength(1);
+  expect(equalA[0]).toMatchObject({ remaining: 0, exhausted: true, conflicting: true });
+  expect(equalA[0]!.used).toBeUndefined();
+  expect(equalA[0]!.limit).toBeUndefined();
 });
 
 test("quota snapshot callback runs once per updated destination and never for cached or offline reads", async () => {

@@ -78,9 +78,56 @@ export function statsNameMaps(store: ObservationStore, candidates: readonly Cand
 }
 function ms(value: number | null): string { return value === null ? "unknown" : `${value.toFixed(1)} ms`; }
 function pct(value: number | null): string { return value === null ? "unknown" : `${(value * 100).toFixed(1)}%`; }
-function sumKnown(values: (number | null)[]): number | null {
-  const present = values.filter((value): value is number => value !== null);
-  return present.length ? present.reduce((total, value) => total + value, 0) : null;
+interface AttemptCounts {
+  errors: number; cancellations: number;
+  auxiliaryDone: number; auxiliaryFailed: number; auxiliaryCancelled: number;
+}
+function attemptCounts(rows: readonly AttemptRow[]): AttemptCounts {
+  let errors = 0, cancellations = 0, auxiliaryDone = 0, auxiliaryFailed = 0, auxiliaryCancelled = 0;
+  for (const row of rows) {
+    const failed = row.transport !== "done" && row.transport !== "abort";
+    const cancelled = row.transport === "abort";
+    if (failed) errors++;
+    if (cancelled) cancellations++;
+    if (row.purpose !== "main") {
+      if (row.transport === "done") auxiliaryDone++;
+      else if (cancelled) auxiliaryCancelled++;
+      else auxiliaryFailed++;
+    }
+  }
+  return { errors, cancellations, auxiliaryDone, auxiliaryFailed, auxiliaryCancelled };
+}
+function tokenCounter(rows: readonly AttemptRow[], field: "input_tokens" | "output_tokens" | "cache_read_tokens" | "cache_write_tokens"): string {
+  let known = 0;
+  let total = 0;
+  for (const row of rows) {
+    const value = row[field];
+    if (value === null) continue;
+    known++;
+    total += value;
+  }
+  if (!known) return `unknown (0/${rows.length} attempts known)`;
+  return known === rows.length ? String(total) : `${total} (${known}/${rows.length} attempts known)`;
+}
+const checkEvidenceKinds: Record<string, true> = {
+  check_pass: true, check_fail: true, first_check_failed: true, repair: true, clean: true,
+};
+interface ObjectiveEvidence { complete: boolean; hasEvidence: boolean; checks: number; repairs: number; firstFailures: number }
+interface ObjectiveSummary {
+  checks: number | null; repairs: number | null; firstFailures: number | null;
+  evidenceTasks: number; completeTasks: number; totalTasks: number;
+}
+function objectiveSummary(rows: readonly TaskRow[], byTask: ReadonlyMap<string, ObjectiveEvidence>): ObjectiveSummary {
+  const entries = rows.map(row => byTask.get(row.task_id)).filter((entry): entry is ObjectiveEvidence => entry !== undefined);
+  const evidenced = entries.filter(entry => entry.hasEvidence);
+  const known = (pick: (entry: ObjectiveEvidence) => number) =>
+    evidenced.length ? evidenced.reduce((total, entry) => total + pick(entry), 0) : null;
+  return {
+    checks: known(entry => entry.checks), repairs: known(entry => entry.repairs),
+    firstFailures: known(entry => entry.firstFailures),
+    evidenceTasks: evidenced.length, completeTasks: entries.filter(entry => entry.complete).length,
+    totalTasks: rows.length,
+  };
 }
 
 function emptyReport(period: Period, from: number): StatsReport {
@@ -120,7 +167,11 @@ export function computeStats(directory: string, period: Period, modelName: (id: 
     const oldest = Math.min(...[...tasks.map(task => task.started_at), ...quota.map(row => row.at)]);
     const actualFrom = Number.isFinite(oldest) && oldest > from + 60_000 ? oldest : undefined;
     const callById = new Map(calls.map(call => [call.call_id, call]));
-    const taskById = new Map(tasks.map(task => [task.task_id, task]));
+    const callsByTask = new Map<string, CallRow[]>();
+    for (const call of calls) {
+      const list = callsByTask.get(call.task_id);
+      if (list) list.push(call); else callsByTask.set(call.task_id, [call]);
+    }
 
     const groups = new Map<string, AttemptRow[]>();
     for (const attempt of attempts) {
@@ -140,32 +191,27 @@ export function computeStats(directory: string, period: Period, modelName: (id: 
       const tps = successful.flatMap(row => row.first_delta_ms !== null && row.total_ms !== null && row.total_ms > row.first_delta_ms &&
         row.output_tokens !== null && row.output_tokens > 1 ? [(row.output_tokens - 1) * 1000 / (row.total_ms - row.first_delta_ms)] : []);
       const medianTps = median(tps);
-      const tokenRows = rows.filter(row => row.input_tokens !== null || row.output_tokens !== null ||
-        row.cache_read_tokens !== null || row.cache_write_tokens !== null);
-      const tokens = {
-        input: sumKnown(tokenRows.map(row => row.input_tokens)), output: sumKnown(tokenRows.map(row => row.output_tokens)),
-        cacheRead: sumKnown(tokenRows.map(row => row.cache_read_tokens)), cacheWrite: sumKnown(tokenRows.map(row => row.cache_write_tokens)),
-      };
-      const cacheRows = rows.filter(row => row.input_tokens !== null && row.output_tokens !== null &&
-        row.cache_read_tokens !== null && row.cache_write_tokens !== null);
+      const cacheRows = rows.filter(row => row.input_tokens !== null && row.cache_read_tokens !== null &&
+        row.cache_write_tokens !== null);
       const cacheDenominator = cacheRows.reduce((total, row) => total + row.input_tokens! + row.cache_read_tokens! + row.cache_write_tokens!, 0);
       const cacheRatio = cacheDenominator > 0
         ? cacheRows.reduce((total, row) => total + row.cache_read_tokens!, 0) / cacheDenominator : null;
+      const cacheText = cacheRatio === null
+        ? `unknown (${cacheRows.length}/${rows.length} attempts complete)`
+        : `${(cacheRatio * 100).toFixed(1)}% (${cacheRows.length}/${rows.length} attempts complete)`;
       const deliveries = new Set(rows.filter(row => row.purpose === "main" && row.transport === "done" &&
         callById.get(row.call_id)?.effective_key !== null).map(row => row.call_id)).size;
-      const auxiliary = rows.filter(row => row.purpose !== "main" && row.transport === "done").length;
-      const cancellations = rows.filter(row => row.transport === "abort").length;
-      const errors = rows.filter(row => row.purpose === "main" && row.transport !== "done" && row.transport !== "abort").length;
+      const counts = attemptCounts(rows);
       const label = `${modelName(first.model_id)} · ${first.effort ?? "unknown"} · ${providerName(first.provider_id)} · ${call.effective_kind} · ${call.phase}`;
       const detail = [
         label,
-        `Sent attempts: ${rows.length} · Deliveries: ${deliveries} · Errors: ${errors} · Cancellations: ${cancellations}`,
-        `Auxiliary judge responses: ${auxiliary}`,
+        `Sent attempts: ${rows.length} · Deliveries: ${deliveries} · Errors: ${counts.errors} · Cancellations: ${counts.cancellations}`,
+        `Auxiliary judge: ${counts.auxiliaryDone} delivered · ${counts.auxiliaryFailed} failed · ${counts.auxiliaryCancelled} cancelled`,
         `First delta p50: ${ms(nearest(firstDeltas, .5))} · p95: ${ms(nearest(firstDeltas, .95))}`,
         `Total duration p50: ${ms(nearest(totals, .5))} · p95: ${ms(nearest(totals, .95))}`,
         `Median tokens/s: ${medianTps === null ? "unknown" : medianTps.toFixed(1)}`,
-        `Tokens: input ${tokens.input ?? "unknown"} · output ${tokens.output ?? "unknown"} · cacheRead ${tokens.cacheRead ?? "unknown"} · cacheWrite ${tokens.cacheWrite ?? "unknown"}`,
-        `Cache ratio: ${cacheRatio === null ? "unknown" : `${(cacheRatio * 100).toFixed(1)}%`}`,
+        `Tokens: input ${tokenCounter(rows, "input_tokens")} · output ${tokenCounter(rows, "output_tokens")} · cacheRead ${tokenCounter(rows, "cache_read_tokens")} · cacheWrite ${tokenCounter(rows, "cache_write_tokens")}`,
+        `Cache ratio: ${cacheText}`,
       ].join("\n");
       models.push({ label, detail, volume: rows.length, key: label });
     }
@@ -180,15 +226,13 @@ export function computeStats(directory: string, period: Period, modelName: (id: 
     for (const [providerId, rows] of providerRows) {
       const deliveries = new Set(rows.filter(row => row.purpose === "main" && row.transport === "done" &&
         callById.get(row.call_id)?.effective_key !== null).map(row => row.call_id)).size;
-      const auxiliary = rows.filter(row => row.purpose !== "main" && row.transport === "done").length;
-      const errors = rows.filter(row => row.purpose === "main" && row.transport !== "done" && row.transport !== "abort").length;
-      const cancellations = rows.filter(row => row.transport === "abort").length;
+      const counts = attemptCounts(rows);
       const label = providerName(providerId);
       const detail = [
         label,
         "Auto-attributable attempts (separate from provider-wide usage change)",
-        `Sent attempts: ${rows.length} · Deliveries: ${deliveries} · Errors: ${errors} · Cancellations: ${cancellations}`,
-        `Auxiliary judge responses: ${auxiliary}`,
+        `Sent attempts: ${rows.length} · Deliveries: ${deliveries} · Errors: ${counts.errors} · Cancellations: ${counts.cancellations}`,
+        `Auxiliary judge: ${counts.auxiliaryDone} delivered · ${counts.auxiliaryFailed} failed · ${counts.auxiliaryCancelled} cancelled`,
       ].join("\n");
       providers.push({ label, detail, volume: rows.length, key: label });
     }
@@ -220,6 +264,19 @@ export function computeStats(directory: string, period: Period, modelName: (id: 
       const list = signalsByCall.get(signal.call_id);
       if (list) list.push(signal); else signalsByCall.set(signal.call_id, [signal]);
     }
+    const objectiveByTask = new Map<string, ObjectiveEvidence>();
+    for (const task of tasks) {
+      const taskCalls = callsByTask.get(task.task_id) ?? [];
+      const complete = task.observation_complete === 1 && taskCalls.every(call => call.observation_complete === 1);
+      const relevant = taskCalls.flatMap(call => signalsByCall.get(call.call_id) ?? [])
+        .filter(signal => checkEvidenceKinds[signal.kind] === true);
+      objectiveByTask.set(task.task_id, {
+        complete, hasEvidence: complete && relevant.length > 0,
+        checks: relevant.filter(signal => signal.kind === "check_pass" || signal.kind === "check_fail").length,
+        repairs: relevant.filter(signal => signal.kind === "repair").length,
+        firstFailures: relevant.filter(signal => signal.kind === "first_check_failed").length,
+      });
+    }
     const taskGroups = new Map<string, TaskRow[]>();
     for (const task of tasks) {
       const list = taskGroups.get(task.root_kind);
@@ -229,18 +286,15 @@ export function computeStats(directory: string, period: Period, modelName: (id: 
     const summarizeTasks = (label: string, rows: TaskRow[]): StatsRow => {
       const ids = new Set(rows.map(row => row.task_id));
       const taskCalls = calls.filter(call => ids.has(call.task_id));
-      const taskCallIds = new Set(taskCalls.map(call => call.call_id));
-      const taskSignals = signals.filter(signal => taskCallIds.has(signal.call_id));
-      const checks = taskSignals.filter(signal => signal.kind === "check_pass" || signal.kind === "check_fail").length;
-      const repairs = taskSignals.filter(signal => signal.kind === "repair").length;
-      const firstFailures = taskSignals.filter(signal => signal.kind === "first_check_failed").length;
       const favorable = rows.filter(row => row.rating === "solved").length;
       const rated = rows.filter(row => row.rating === "solved" || row.rating === "failed").length;
       const deliveredTasks = new Set(taskCalls.filter(call => call.effective_key !== null).map(call => call.task_id)).size;
+      const objective = objectiveSummary(rows, objectiveByTask);
       const detail = [
         label,
         `Tasks: ${rows.length} · With delivered inference: ${deliveredTasks}/${rows.length}`,
-        `Checks: ${checks} · Repairs: ${repairs} · First check failures: ${firstFailures}`,
+        `Checks: ${objective.checks ?? "unknown"} · Repairs: ${objective.repairs ?? "unknown"} · First check failures: ${objective.firstFailures ?? "unknown"}`,
+        `Objective evidence: ${objective.evidenceTasks}/${objective.totalTasks} tasks with check signals · ${objective.completeTasks}/${objective.totalTasks} complete observations`,
         `Favorable ratings: ${favorable} · Rated: ${rated}/${rows.length} · Label coverage: ${rows.length ? `${rated}/${rows.length}` : "0/0"}`,
       ].join("\n");
       return { label, detail, volume: rows.length, key: label };
@@ -282,13 +336,17 @@ export function computeStats(directory: string, period: Period, modelName: (id: 
       return ordered.some((attempt, index) => index > 0 && ordered[index - 1]!.transport !== "done" &&
         attempt.model_id !== ordered[index - 1]!.model_id);
     });
-    const callsByTask = new Map<string, CallRow[]>();
-    for (const call of calls) {
-      if (call.effective_key === null) continue;
-      const list = callsByTask.get(call.task_id);
-      if (list) list.push(call); else callsByTask.set(call.task_id, [call]);
-    }
-    const possibleTransitions = [...callsByTask.values()].reduce((total, rows) => total + Math.max(0, rows.length - 1), 0);
+    const possibleTransitions = [...callsByTask.values()].reduce((total, rows) => {
+      const ordered = [...rows].sort((a, b) => a.sequence - b.sequence);
+      let count = 0;
+      for (let index = 1; index < ordered.length; index++) {
+        const previous = ordered[index - 1]!;
+        const current = ordered[index]!;
+        if (previous.effective_key !== null && current.effective_key !== null &&
+            current.sequence === previous.sequence + 1) count++;
+      }
+      return total + count;
+    }, 0);
     const selectionSamples = calls.map(call => call.selection_ms).filter((value): value is number => value !== null && Number.isFinite(value) && value >= 0);
     const countSignal = (kind: string) => signals.filter(signal => signal.kind === kind).length;
     const routing: StatsRow[] = [
@@ -298,7 +356,7 @@ export function computeStats(directory: string, period: Period, modelName: (id: 
         detail: `Blocked inferences: ${blockedCalls.length}\nSent inferences: ${sentCalls.length}` },
       { label: "Recovery and transitions", key: "recovery", volume: fallbackCalls.length,
         detail: [`Fallback: ${fallbackCalls.length}/${sentCalls.length} inferences sent`,
-          `Retries: ${countSignal("retry")} · Escalations: ${countSignal("escalation")}/${possibleTransitions} possible adjacent transitions · Switches: ${countSignal("switch")}/${possibleTransitions} possible adjacent transitions`].join("\n") },
+          `Retries: ${countSignal("retry")} · Escalations: ${countSignal("escalation")}/${possibleTransitions} possible sequential adjacent transitions · Switches: ${countSignal("switch")}/${possibleTransitions} possible sequential adjacent transitions`].join("\n") },
       { label: "Ranking latency", key: "latency", volume: selectionSamples.length,
         detail: `Ranking latency p50: ${ms(nearest(selectionSamples, .5))} · p95: ${ms(nearest(selectionSamples, .95))}` },
       { label: "Routing accuracy", key: "accuracy", volume: 0,
@@ -307,21 +365,16 @@ export function computeStats(directory: string, period: Period, modelName: (id: 
 
     const totalAttempts = attempts.length;
     const deliveries = calls.filter(call => call.effective_key !== null).length;
-    const mainAttempts = attempts.filter(attempt => attempt.purpose === "main");
-    const errors = mainAttempts.filter(attempt => attempt.transport !== "done" && attempt.transport !== "abort").length;
-    const cancellations = mainAttempts.filter(attempt => attempt.transport === "abort").length;
-    const auxiliaryJudge = attempts.filter(attempt => attempt.purpose !== "main" && attempt.transport === "done").length;
+    const overallCounts = attemptCounts(attempts);
     const costKnown = attempts.filter(attempt => (attempt.state === "settled" && attempt.settled_micro_usd !== null) ||
       attempt.state === "included" || attempt.state === "local").length;
-    const overallTasks = summarizeTasks("All tasks", tasks);
-    const checks = signals.filter(signal => signal.kind === "check_pass" || signal.kind === "check_fail").length;
-    const repairs = signals.filter(signal => signal.kind === "repair").length;
+    const overallObjective = objectiveSummary(tasks, objectiveByTask);
     const overview = [
       `Auto stats · ${period}${actualFrom ? ` · data from ${new Date(actualFrom).toISOString()}` : ""}`,
-      `Attempts: ${totalAttempts} · Deliveries: ${deliveries} · Errors: ${errors} · Cancellations: ${cancellations} · Auxiliary judge: ${auxiliaryJudge}`,
+      `Attempts: ${totalAttempts} · Deliveries: ${deliveries} · Errors: ${overallCounts.errors} · Cancellations: ${overallCounts.cancellations} · Auxiliary judge: ${overallCounts.auxiliaryDone} delivered · ${overallCounts.auxiliaryFailed} failed · ${overallCounts.auxiliaryCancelled} cancelled`,
       `Cost coverage: ${costKnown}/${totalAttempts} attempts with known cost`,
       `Inferences: ${sentCalls.length} sent · ${blockedCalls.length} blocked · Fallback: ${fallbackCalls.length}/${sentCalls.length} inferences sent`,
-      `Tasks: ${tasks.length} · Checks: ${checks} · Rework: ${repairs} · Label coverage: ${overallTasks.detail.split("\n")[3]!.split("Label coverage: ")[1]}`,
+      `Tasks: ${tasks.length} · Checks: ${overallObjective.checks ?? "unknown"} · Rework: ${overallObjective.repairs ?? "unknown"} · Objective evidence: ${overallObjective.evidenceTasks}/${tasks.length} tasks · Complete observations: ${overallObjective.completeTasks}/${tasks.length} · Label coverage: ${labeledTasks.length}/${tasks.length}`,
       costLine,
       `Provider usage change · may include other clients: ${quotaGroups.size} series · separate from Auto-attributable attempts`,
       "Routing accuracy: unavailable without paired outcomes",
@@ -362,7 +415,7 @@ export async function showStats(ctx: ExtensionCommandContext, directory: string,
     return;
   }
   if (ctx.sessionManager.getSessionFile() === undefined) {
-    ctx.ui.notify("No Auto history for this period.", "info");
+    ctx.ui.notify("Auto stats: session only.", "info");
     return;
   }
   const path = join(directory, "history.sqlite");

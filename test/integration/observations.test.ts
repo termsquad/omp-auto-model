@@ -110,6 +110,24 @@ test("store persists opaque rows, rotates generation and preserves mode", () => 
   } finally { rmSync(dir, { recursive: true, force: true }); }
 });
 
+test("unreadable history control never implies consent or yields unsalted identities", () => {
+  const dir = tempDir("obs-control-lock-");
+  const store = new ObservationStore(dir);
+  try {
+    using lock = new Database(join(dir, "history.sqlite"));
+    const candidate = build(8).list[0]!;
+    const expected = store.identity(candidate);
+    lock.run("BEGIN EXCLUSIVE");
+    try {
+      expect(store.noticeVersion()).toBeUndefined();
+      expect(() => store.identity(candidate)).toThrow();
+      expect(() => store.quotaProvider(candidate)).toThrow();
+    } finally { lock.run("ROLLBACK"); }
+    expect(store.noticeVersion()).toBe(0);
+    expect(store.identity(candidate)).toEqual(expected);
+  } finally { store.close(); rmSync(dir, { recursive: true, force: true }); }
+});
+
 test("two processes writing the same keys never duplicate rows", async () => {
   const dir = tempDir("obs-proc-");
   const taskId = crypto.randomUUID();
@@ -125,30 +143,54 @@ test("two processes writing the same keys never duplicate rows", async () => {
       try {
         const store = new ObservationStore(dir);
         if (store.unavailable) process.exit(4);
+        console.log("ready");
+        await Bun.stdin.text();
         const now = Date.now();
-        let ok = false;
-        for (let attempt = 0; attempt < 200000 && !ok; attempt++) {
-          ok = store.append({
-            task: { taskId, startedAt: now, lastActivityAt: now, rootKind: "edit", complexity: 1, status: "open" },
-            calls: [{ callId, taskId, sequence: 1, phase: "intake", effectiveKind: "edit", floor: 1, profile: "auto",
-              pin: false, source: "local", totalMs: 1 }],
-            attempts: [{ callId, ordinal: 1, purpose: "main", providerId: "b".repeat(64), modelId: "c".repeat(64),
-              effort: "low", billingClass: "subscription", transport: "done", state: "included" }],
-          }, 1);
-        }
-        const failed = store.failed;
-        store.close();
-        process.exit(ok ? 0 : failed ? 2 : 6);
+        const batch = {
+          task: { taskId, startedAt: now, lastActivityAt: now, rootKind: "edit", complexity: 1, status: "open" },
+          calls: [{ callId, taskId, sequence: 1, phase: "intake", effectiveKind: "edit", floor: 1, profile: "auto",
+            pin: false, source: "local", totalMs: 1 }],
+          attempts: [{ callId, ordinal: 1, purpose: "main", providerId: "b".repeat(64), modelId: "c".repeat(64),
+            effort: "low", billingClass: "subscription", transport: "done", state: "included" }],
+        };
+        const deadline = performance.now() + 2_000;
+        try {
+          do {
+            if (store.append(batch, 1)) process.exitCode = 0;
+            else if (store.unavailable || !store.failed) process.exitCode = 3;
+            else {
+              process.exitCode = 2;
+              await Bun.sleep(5);
+              continue;
+            }
+            break;
+          } while (performance.now() < deadline);
+          if (process.exitCode !== 0) console.error("Observation append failed:", process.exitCode);
+        } finally { store.close(); }
       } catch (error) {
         console.error(String(error));
         process.exit(3);
       }
     `;
-    const children = [0, 1].map(() => Bun.spawn([process.execPath, "-e", script], { cwd: root,
-      env: { ...process.env, OBS_DIR: dir, OBS_TASK: taskId, OBS_CALL: callId }, stdout: "ignore", stderr: "ignore" }));
-    const exits = await Promise.all(children.map(child => child.exited));
-    expect(exits.every(code => code === 0 || code === 2)).toBe(true);
-    expect(exits.filter(code => code === 0).length).toBeGreaterThanOrEqual(1);
+    const spawn = () => Bun.spawn([process.execPath, "-e", script], { cwd: root,
+      env: { ...process.env, OBS_DIR: dir, OBS_TASK: taskId, OBS_CALL: callId }, stdin: "pipe", stdout: "pipe", stderr: "inherit" });
+    const children: ReturnType<typeof spawn>[] = [];
+    try {
+      // Open both connections first; only the writes should compete.
+      for (let index = 0; index < 2; index++) {
+        const child = spawn();
+        children.push(child);
+        const reader = child.stdout.getReader();
+        try { expect(new TextDecoder().decode((await reader.read()).value)).toBe("ready\n"); }
+        finally { reader.releaseLock(); }
+      }
+      for (const child of children) child.stdin.end();
+      const exits = await Promise.all(children.map(child => child.exited));
+      expect(exits).toEqual([0, 0]);
+    } finally {
+      for (const child of children) if (child.exitCode === null) child.kill();
+      await Promise.all(children.map(child => child.exited));
+    }
     const db = new Database(join(dir, "history.sqlite"));
     try {
       expect(db.query<{ count: number }, []>("SELECT COUNT(*) AS count FROM tasks").get()!.count).toBe(1);
@@ -205,7 +247,7 @@ test("retention purges complete aged and oversized tasks and marks an oversized 
     const db = new Database(join(dir, "history.sqlite"));
     try {
       db.run("BEGIN");
-      const insertTask = db.query("INSERT INTO tasks VALUES (?, ?, ?, 'edit', 1, NULL, 'ended', 'unknown', 1)");
+      const insertTask = db.query("INSERT INTO tasks VALUES (?, ?, ?, 'edit', 1, NULL, 'ended', 'unknown', 1, 0)");
       for (let index = 0; index < 10_001; index++) {
         const id = index === 0 ? oldestTask : crypto.randomUUID();
         insertTask.run(id, now + 1000 + index, now + 1000 + index);
@@ -225,7 +267,7 @@ test("retention purges complete aged and oversized tasks and marks an oversized 
       expect(verify.query<{ count: number }, [string]>("SELECT COUNT(*) AS count FROM tasks WHERE task_id = ?").get(oldestTask)!.count).toBe(0);
       expect(verify.query<{ count: number }, [string]>("SELECT COUNT(*) AS count FROM calls WHERE call_id = ?").get(oldestCall)!.count).toBe(0);
       expect(verify.query<{ count: number }, []>("SELECT COUNT(*) AS count FROM attempts").get()!.count).toBe(0);
-      verify.query("INSERT INTO tasks VALUES (?, ?, ?, 'edit', 1, NULL, 'open', 'unknown', 1)").run(bigTask, now + 100_000, now + 100_000);
+      verify.query("INSERT INTO tasks VALUES (?, ?, ?, 'edit', 1, NULL, 'open', 'unknown', 1, 0)").run(bigTask, now + 100_000, now + 100_000);
       verify.query(`INSERT INTO calls(call_id, task_id, sequence, phase, effective_kind, floor, profile, pin, source,
         observation_complete) VALUES (?, ?, 1, 'intake', 'edit', 1, 'auto', 0, 'local', 1)`).run(bigCall, bigTask);
       verify.run("BEGIN");
@@ -261,6 +303,61 @@ test("retention purges complete aged and oversized tasks and marks an oversized 
   } finally { rmSync(dir, { recursive: true, force: true }); }
 }, 15_000);
 
+test("version 1 history migrates without restarting previously capped capture", () => {
+  const agentDir = tempDir("obs-schema-upgrade-");
+  try {
+    const dir = historyDir(agentDir);
+    const taskId = crypto.randomUUID();
+    const first = sampleBatch(taskId, crypto.randomUUID());
+    const original = new ObservationStore(dir);
+    try { expect(original.append(first, original.state().generation)).toBe(true); }
+    finally { original.close(); }
+    {
+      using db = new Database(historyPath(agentDir));
+      db.run("ALTER TABLE tasks DROP COLUMN capture_capped");
+      db.run("UPDATE tasks SET observation_complete = 0");
+      db.run("PRAGMA user_version = 1");
+    }
+    const migrated = new ObservationStore(dir);
+    try {
+      const next = sampleBatch(taskId, crypto.randomUUID());
+      next.calls![0]!.sequence = 2;
+      expect(migrated.append(next, migrated.state().generation)).toBe(true);
+      expect(rows(agentDir, "SELECT call_id FROM calls")).toEqual([{ call_id: first.calls![0]!.callId }]);
+      expect(rows(agentDir, "SELECT observation_complete FROM tasks")).toEqual([{ observation_complete: 0 }]);
+    } finally { migrated.close(); }
+  } finally { rmSync(agentDir, { recursive: true, force: true }); }
+});
+
+test("crossing the global attempt cap evicts the oldest whole task before reopening", () => {
+  const agentDir = tempDir("obs-global-cap-");
+  const store = new ObservationStore(historyDir(agentDir));
+  try {
+    const oldest = crypto.randomUUID();
+    const oldCall = crypto.randomUUID();
+    const recent = crypto.randomUUID();
+    const recentCall = crypto.randomUUID();
+    const now = Date.now();
+    const generation = store.state().generation;
+    expect(store.append(sampleBatch(oldest, oldCall, now - 60_000), generation)).toBe(true);
+    expect(store.append(sampleBatch(recent, recentCall, now), generation)).toBe(true);
+    {
+      using db = new Database(historyPath(agentDir));
+      db.query(`WITH RECURSIVE n(i) AS (VALUES(2) UNION ALL SELECT i+1 FROM n WHERE i < 49999)
+        INSERT INTO attempts(call_id, ordinal, purpose, provider_id, model_id, effort, billing_class, transport,
+          state, committed, discarded)
+        SELECT call_id, n.i, purpose, provider_id, model_id, effort, billing_class, transport, state, committed, discarded
+        FROM attempts CROSS JOIN n WHERE call_id = ? AND ordinal = 1`).run(oldCall);
+    }
+    const extra = sampleBatch(recent, recentCall, now, 2).attempts!;
+    expect(store.append({ attempts: extra }, generation)).toBe(true);
+    expect(rows(agentDir, "SELECT task_id FROM tasks")).toEqual([{ task_id: recent }]);
+    expect(rows(agentDir, "SELECT call_id, ordinal FROM attempts ORDER BY ordinal")).toEqual([
+      { call_id: recentCall, ordinal: 1 }, { call_id: recentCall, ordinal: 2 },
+    ]);
+  } finally { store.close(); rmSync(agentDir, { recursive: true, force: true }); }
+}, 15_000);
+
 test("history rejects symlinks, open permissions, future schemas and unwritable storage without repair", () => {
   const base = tempDir("obs-security-");
   try {
@@ -287,14 +384,14 @@ test("history rejects symlinks, open permissions, future schemas and unwritable 
     const future = new ObservationStore(futureDir);
     future.close();
     const raw = new Database(join(futureDir, "history.sqlite"));
-    raw.run("PRAGMA user_version = 2");
+    raw.run("PRAGMA user_version = 3");
     raw.close();
     const futureAgain = new ObservationStore(futureDir);
     expect(futureAgain.unavailable).toBe(true);
     expect(futureAgain.append(sampleBatch(crypto.randomUUID(), crypto.randomUUID()), 1)).toBe(false);
     futureAgain.close();
     const check = new Database(join(futureDir, "history.sqlite"));
-    expect(check.query<{ user_version: number }, []>("PRAGMA user_version").get()!.user_version).toBe(2);
+    expect(check.query<{ user_version: number }, []>("PRAGMA user_version").get()!.user_version).toBe(3);
     check.close();
 
     const auxDir = join(base, "aux");
@@ -532,6 +629,9 @@ test("session-only stats and learning commands neither create nor mutate persist
         await session.prompt("/omp-auto learning observe");
       } });
     expect(second.trace.filter(entry => entry.event === "send")).toHaveLength(1);
+    expect(second.notifications).toContain("Auto stats: session only.");
+    expect(second.notifications).toContain("Local Auto history is unavailable in a session-only session.");
+    expect(second.notifications.join("\n")).not.toMatch(/Auto stats ·|Attempts:/);
     const reopened = new ObservationStore(historyDir(agentDir));
     expect(reopened.summary().attempts).toBe(1);
     expect(reopened.state().generation).toBe(generation);
@@ -546,7 +646,7 @@ test("unavailable history warns once and never changes routing or recreates the 
     const store = new ObservationStore(historyDir(agentDir));
     store.close();
     const raw = new Database(historyPath(agentDir));
-    raw.run("PRAGMA user_version = 2");
+    raw.run("PRAGMA user_version = 3");
     raw.close();
     const result = await sdk("plain", {
       launcher: true, productRouter: true, persist: true, agentDir, model: `${A}/shared`, prompt: "Fix a typo",
@@ -557,7 +657,7 @@ test("unavailable history warns once and never changes routing or recreates the 
     expect(result.notifications.filter(text => text === OBSERVATION_WARNING)).toHaveLength(1);
     expect(result.notifications.join("\n")).toContain("Learning: unavailable");
     const check = new Database(historyPath(agentDir));
-    try { expect(check.query<{ user_version: number }, []>("PRAGMA user_version").get()!.user_version).toBe(2); }
+    try { expect(check.query<{ user_version: number }, []>("PRAGMA user_version").get()!.user_version).toBe(3); }
     finally { check.close(); }
   } finally { rmSync(agentDir, { recursive: true, force: true }); }
 }, 15_000);
@@ -630,12 +730,16 @@ test("quota history groups windows, keeps conservative duplicates and observes o
     const duplicate = store.quotaRows(candidate, [providerWindow(.4, base + 60_000)], base + 60_000);
     expect(duplicate[0]!.deltaState).toBe("unknown");
     expect(store.append({ quota: duplicate }, store.state().generation)).toBe(true);
+    const higher = store.quotaRows(candidate, [providerWindow(.7, base + 60_000)], base + 60_000);
+    expect(store.append({ quota: higher }, store.state().generation)).toBe(true);
     const stored = new Database(join(dir, "history.sqlite"));
     try {
       const row = stored.query<{ remaining_min: number; delta_state: string; delta_remaining: number | null },
         [number]>("SELECT remaining_min, delta_state, delta_remaining FROM quota WHERE duration_ms = ? AND scope_class = 'provider' ORDER BY at DESC LIMIT 1")
         .get(3_600_000)!;
       expect(row).toEqual({ remaining_min: .4, delta_state: "unknown", delta_remaining: null });
+      expect(stored.query<{ count: number }, [number]>("SELECT COUNT(*) AS count FROM quota WHERE at = ? AND duration_ms = 3600000 AND scope_class = 'provider'")
+        .get(base + 60_000)!.count).toBe(1);
     } finally { stored.close(); }
     expect(store.quotaRows(candidate, [providerWindow(.9, base + 120_000)], base + 120_000)[0]!.deltaState).toBe("unknown");
     expect(store.quotaRows(candidate, [providerWindow(.2, base + 180_000, { resetKind: "incremental" })], base + 180_000)[0]!.deltaState).toBe("unknown");
@@ -645,16 +749,56 @@ test("quota history groups windows, keeps conservative duplicates and observes o
     expect(stale[0]).toMatchObject({ remainingMin: null, windowsUnknown: 1 });
     const oldGeneration = store.state().generation;
     const pending = store.quotaRows(candidate, [providerWindow(.4, base + 360_000)], base + 360_000);
+    using persisted = new Database(join(dir, "history.sqlite"), { readonly: true });
+    const samples = persisted.query<{ count: number }, []>("SELECT COUNT(*) AS count FROM quota");
+    expect(samples.get()!.count).toBeGreaterThan(0);
     store.clear();
+    expect(samples.get()!.count).toBe(0);
     expect(store.append({ quota: pending }, oldGeneration)).toBe(false);
+    expect(samples.get()!.count).toBe(0);
     const afterClear = store.quotaRows(candidate, [providerWindow(.3, base + 420_000)], base + 420_000);
     expect(afterClear[0]!.deltaState).toBe("unknown");
     expect(store.append({ quota: afterClear }, store.state().generation)).toBe(true);
     store.close();
     const reloaded = new ObservationStore(dir);
-    expect(reloaded.quotaRows(candidate, [providerWindow(.1, base + 300_000)], base + 300_000)[0]!.deltaState).toBe("unknown");
+    expect(reloaded.quotaRows(candidate, [providerWindow(.1, base + 480_000)], base + 480_000)[0]!.deltaState).toBe("unknown");
     reloaded.close();
   } finally { rmSync(dir, { recursive: true, force: true }); }
+});
+
+test("quota deltas abstain across interleaved writes, conflicting samples and changed limits", () => {
+  const dir = tempDir("obs-quota-serial-");
+  const first = new ObservationStore(dir);
+  const second = new ObservationStore(dir);
+  try {
+    const candidate = build(8).list[0]!;
+    const now = Date.now();
+    const record = (store: ObservationStore, offset: number, remaining: number, limit = 100) => {
+      const fetchedAt = now + offset;
+      const quota = store.quotaRows(candidate, [{
+        scope: { provider: candidate.model.provider }, fetchedAt, remaining, resetsAt: now + 3_600_000,
+        durationMs: 3_600_000, exhausted: false, unit: "requests", used: (1 - remaining) * limit, limit,
+      }], fetchedAt);
+      expect(store.append({ quota }, store.state().generation)).toBe(true);
+    };
+    record(first, 0, .9);
+    record(second, 100, .8);
+    record(first, 200, .7);
+    record(second, 200, .6);
+    record(first, 300, .5);
+    record(second, 400, .5);
+    record(second, 500, .4, 50);
+    record(second, 450, .45, 50);
+    using db = new Database(join(dir, "history.sqlite"));
+    const recorded = db.query<{ at: number; remaining_min: number; delta_state: string }, []>(
+      "SELECT at, remaining_min, delta_state FROM quota ORDER BY at").all();
+    expect(recorded.filter(row => [200, 300, 450, 500].includes(row.at - now))).toEqual([
+      { at: now + 200, remaining_min: .6, delta_state: "unknown" },
+      { at: now + 300, remaining_min: .5, delta_state: "unknown" },
+      { at: now + 450, remaining_min: .45, delta_state: "unknown" },
+      { at: now + 500, remaining_min: .4, delta_state: "unknown" },
+    ]);
+  } finally { first.close(); second.close(); rmSync(dir, { recursive: true, force: true }); }
 });
 
 test("stats compute paired metrics, fallback ratio and cost per solved task without fabricated certainty", () => {
@@ -721,6 +865,37 @@ test("stats compute paired metrics, fallback ratio and cost per solved task with
   } finally { rmSync(dir, { recursive: true, force: true }); }
 });
 
+test("stats report unmeasured usage and outcomes without bridging a blocked inference", () => {
+  const dir = tempDir("obs-stats-coverage-");
+  const store = new ObservationStore(dir);
+  try {
+    const now = Date.now();
+    const taskId = crypto.randomUUID();
+    const first = sampleBatch(taskId, crypto.randomUUID(), now);
+    const blocked = sampleBatch(taskId, crypto.randomUUID(), now);
+    const next = sampleBatch(taskId, crypto.randomUUID(), now);
+    const firstCall = first.calls![0]!;
+    const blockedCall = blocked.calls![0]!;
+    const nextCall = next.calls![0]!;
+    blockedCall.sequence = 2;
+    blockedCall.effective = undefined;
+    blockedCall.blockedReason = "quota";
+    nextCall.sequence = 3;
+    const auxiliary = { ...first.attempts![0]!, ordinal: 2, purpose: "judge" as const, transport: "error" as const,
+      state: "uncertain" as const, stopReason: undefined, inputTokens: undefined, outputTokens: undefined };
+    expect(store.append({
+      task: { ...first.task!, status: "ended" }, calls: [firstCall, blockedCall, nextCall],
+      attempts: [...first.attempts!, auxiliary, ...next.attempts!],
+    }, store.state().generation)).toBe(true);
+    const report = computeStats(dir, "7d", id => id, id => id, now);
+    expect(report.overview.join("\n")).toContain("Attempts: 3 · Deliveries: 2 · Errors: 1");
+    expect(report.overview.join("\n")).toContain("Auxiliary judge: 0 delivered · 1 failed");
+    expect(report.tasks[0]!.detail).toContain("Checks: unknown · Repairs: unknown");
+    expect(report.models[0]!.detail).toMatch(/input.*2\/3/);
+    expect(report.routing.find(row => row.key === "recovery")!.detail).toContain("Switches: 0/0");
+  } finally { store.close(); rmSync(dir, { recursive: true, force: true }); }
+});
+
 test("stats count fallback from ordered attempts and exclude unlabeled auxiliary charges", () => {
   const dir = tempDir("obs-stats-extra-");
   try {
@@ -776,16 +951,112 @@ test("stats count fallback from ordered attempts and exclude unlabeled auxiliary
       incomplete.close();
       const incompleteReport = computeStats(incompleteDir, "30d", id => id, id => id, now).overview.join("\n");
       expect(incompleteReport).toContain("Cost per solved task: unknown");
+      expect(incompleteReport).toContain("known subtotal $0.040000");
       expect(incompleteReport).toContain("incomplete observations");
     } finally { rmSync(incompleteDir, { recursive: true, force: true }); }
   } finally { rmSync(dir, { recursive: true, force: true }); }
 });
 
-for (const scenario of ["partial", "quota"] as const) {
+test("strict quota blocking records the reason without dispatching a request", async () => {
+  const agentDir = tempDir("obs-strict-quota-");
+  try {
+    saveFixturePolicy(agentDir);
+    const result = await sdk("plain", {
+      launcher: true, productRouter: true, persist: true, agentDir, model: `${A}/shared`,
+      prompt: "Fix a typo",
+      async beforePrompt(session) {
+        const store = new PolicyStore(agentDir);
+        const snapshot = store.read();
+        store.save(snapshot, { ...snapshot.policy, providers: {
+          [A]: { ...snapshot.policy.providers[A]!, reserveMode: "strict" },
+          [B]: { ...snapshot.policy.providers[B]!, reserveMode: "strict" },
+        } });
+        await session.prompt("/auto on");
+      },
+    });
+    expect(result.trace.filter(entry => entry.event === "send")).toHaveLength(0);
+    expect(result.messages.at(-1)).toMatchObject({ errorMessage: expect.stringContaining("quota") });
+    expect(rows(agentDir, "SELECT blocked_reason FROM calls")).toEqual([{ blocked_reason: "quota" }]);
+  } finally { rmSync(agentDir, { recursive: true, force: true }); }
+}, 15_000);
+
+test("explicit quota refresh discards buffered history when Auto is deselected", async () => {
+  const agentDir = tempDir("obs-quota-ownership-");
+  try {
+    saveFixturePolicy(agentDir);
+    const result = await sdk("plain", {
+      launcher: true, productRouter: true, persist: true, agentDir, model: `${A}/shared`,
+      prompt: "Fix a typo",
+      async beforePrompt(session) {
+        await session.prompt("/auto on");
+        const usage = session.modelRegistry.authStorage.usage;
+        usage.providerFor = () => ({}) as NonNullable<ReturnType<typeof usage.providerFor>>;
+        usage.invalidate = async () => {};
+        usage.reports = async options => {
+          if (options?.background) return null;
+          if (options?.provider === B) {
+            // Let A supply a sample while B's report is still outstanding.
+            await Bun.sleep(0);
+            await session.setModel(session.modelRegistry.find(A, "shared")!, "default", { persist: false });
+            return null;
+          }
+          if (options?.provider !== A) return null;
+          const now = Date.now();
+          return [{ provider: A, fetchedAt: now, limits: [{
+            id: "day", label: "Day", scope: { provider: A },
+            window: { id: "day", label: "Day", durationMs: 86_400_000, resetsAt: now + 86_400_000 },
+            amount: { unit: "requests", remainingFraction: .9 },
+          }] }];
+        };
+        await session.prompt("/auto usage refresh");
+      },
+    });
+    expect(result.model?.provider).toBe(A);
+    expect(result.notifications.join("\n")).toContain("Quota refreshed.");
+    expect(rows(agentDir, "SELECT at FROM quota")).toEqual([]);
+  } finally { rmSync(agentDir, { recursive: true, force: true }); }
+}, 15_000);
+
+for (const change of ["revoke", "clear"] as const) {
+  test(`tool continuation preserves episode accounting after ${change}`, async () => {
+    const agentDir = tempDir(`obs-episode-${change}-`);
+    try {
+      saveFixturePolicy(agentDir);
+      const result = await sdk("continuity", {
+        launcher: true, productRouter: true, persist: true, agentDir, model: `${A}/shared`,
+        prompt: "Fix a typo",
+        async beforePrompt(session) {
+          await session.prompt("/auto on");
+          session.addDisposer(session.subscribe(event => {
+            if (event.type !== "turn_end" || !event.toolResults?.length) return;
+            if (change === "clear") {
+              const history = new ObservationStore(historyDir(agentDir));
+              try { history.clear(); } finally { history.close(); }
+            } else {
+              const store = new PolicyStore(agentDir);
+              const snapshot = store.read();
+              store.save(snapshot, { ...snapshot.policy, models: {
+                [`${A}/shared`]: { enabled: false }, [`${B}/shared`]: { enabled: false },
+              } });
+            }
+          }));
+        },
+      });
+      expect(result.trace.filter(entry => entry.event === "effect")).toHaveLength(1);
+      expect(result.trace.filter(entry => entry.event === "send")).toHaveLength(change === "clear" ? 2 : 1);
+      expect(rows(agentDir, "SELECT status, observation_complete FROM tasks")).toEqual([
+        change === "clear" ? { status: "ended", observation_complete: 0 } : { status: "interrupted", observation_complete: 1 },
+      ]);
+      if (change === "clear") expect(counts(agentDir)).toMatchObject({ calls: 1, attempts: 1 });
+    } finally { rmSync(agentDir, { recursive: true, force: true }); }
+  }, 15_000);
+}
+
+for (const scenario of ["partial", "quota", "revoked"] as const) {
   test(`history records a bounded attempt sequence for ${scenario} without a third send`, async () => {
     const agentDir = tempDir(`obs-${scenario}-`);
     try {
-      const result = await sdk(scenario === "quota" ? "quota" : "partial", {
+      const result = await sdk(scenario, {
         launcher: true, productRouter: true, persist: true, agentDir, model: `${A}/shared`, prompt: "Fix a typo",
         async beforePrompt(session) {
           saveFixturePolicy(agentDir);
@@ -795,6 +1066,12 @@ for (const scenario of ["partial", "quota"] as const) {
             store.save(snapshot, { ...snapshot.policy, models: { ...snapshot.policy.models, [`${B}/shared`]: { enabled: false } } });
           }
           await session.prompt("/auto on");
+        },
+        async onSendA(call) {
+          if (scenario !== "revoked" || call !== 2) return;
+          const store = new PolicyStore(agentDir);
+          const snapshot = store.read();
+          store.save(snapshot, { ...snapshot.policy, models: { ...snapshot.policy.models, [`${B}/shared`]: { enabled: false } } });
         },
       });
       const sends = result.trace.filter(entry => entry.event === "send");

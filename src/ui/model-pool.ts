@@ -327,6 +327,11 @@ export function installModelPool(pi: ExtensionAPI, router: InferenceRouter, shad
         ctx.ui.notify("Use /omp-auto learning [on|observe|off|clear].", "warning");
         return;
       }
+      if (ctx.sessionManager.getSessionFile() === undefined) {
+        ctx.ui.notify(operation === undefined ? "Auto learning: session only"
+          : "Local Auto history is unavailable in a session-only session.", "info");
+        return;
+      }
       if (operation === "clear" && !ctx.hasUI) {
         ctx.ui.notify("Deleting local history requires interactive confirmation.", "warning");
         return;
@@ -342,11 +347,13 @@ export function installModelPool(pi: ExtensionAPI, router: InferenceRouter, shad
         if (observation.unavailable) throw new Error("Local history is unavailable.");
         if (operation === "clear") {
           observation.clear();
+          router.learningChanged();
           ctx.ui.notify("Local Auto history deleted.", "info");
           return;
         }
         if (operation === "on" || operation === "observe" || operation === "off") {
           observation.setMode(operation as ObservationMode);
+          router.learningChanged();
           ctx.ui.notify(operation === "off" ? "Auto learning: off."
             : operation === "observe" ? "Auto learning: observe · local only · ranking unchanged"
               : "Auto learning: on · local only · ranking unchanged", "info");
@@ -379,7 +386,13 @@ export function installModelPool(pi: ExtensionAPI, router: InferenceRouter, shad
         ctx.ui.notify("Use /omp-auto stats [7d|30d|90d].", "warning");
         return;
       }
-      await showStats(ctx, store.directory, operation);
+      if (!ctx.isIdle() || ctx.hasPendingMessages()) {
+        ctx.ui.notify("Wait for the current turn and queued messages before viewing stats.", "warning");
+        return;
+      }
+      const scoped = await allowedModels(ctx.modelRegistry, settings);
+      const candidates = permittedCandidates(scoped.map(model => ctx.modelRegistry.fitContextWindow(model, settings)), before.policy);
+      await showStats(ctx, store.directory, operation, candidates);
       return;
     }
     if (command === "usage") {

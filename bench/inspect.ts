@@ -19,31 +19,54 @@ async function scripted(columns: number) {
   const reader = (async () => {
     for await (const chunk of child.stdout) output += decoder.decode(chunk, { stream: true });
   })();
-  const keys: [number, string][] = [
-    [1_800, "Fix a typo\r"],
-    [2_500, "/auto explain\r"],
-    [900, "/omp-auto stats\r"],
-    [900, "\x1b"],
-    [500, "/auto learning observe\r"],
-    [500, "/auto feedback solved\r"],
-    [500, "/auto feedback undo\r"],
-    [500, "/auto learning clear\r"],
-    [500, "\x1b"],
-    [500, "\x03\x03"],
-  ];
-  for (const [delay, text] of keys) {
-    await Bun.sleep(delay);
-    try { child.stdin.write(text); child.stdin.flush(); } catch { break; }
-  }
-  const exited = await Promise.race([child.exited, Bun.sleep(15_000).then(() => {
+  const plain = () => output.replace(ansi, "").replace(/\r/g, "");
+  const waitFor = async (pattern: RegExp, label: string, timeout = 20_000) => {
+    const start = Date.now();
+    while (Date.now() - start < timeout) {
+      if (pattern.test(plain())) return;
+      await Bun.sleep(50);
+    }
+    throw new Error(`Inspect TUI missing ${label} response at ${columns} columns`);
+  };
+  const send = (text: string) => {
+    try { child.stdin.write(text); child.stdin.flush(); } catch { /* the TUI already exited */ }
+  };
+  const sendWait = async (command: string, pattern: RegExp, label: string) => {
+    for (let attempt = 0; attempt < 4; attempt++) {
+      send(command);
+      const start = Date.now();
+      while (Date.now() - start < 4_000) {
+        if (pattern.test(plain())) {
+          await Bun.sleep(300);
+          return;
+        }
+        await Bun.sleep(50);
+      }
+    }
+    throw new Error(`Inspect TUI missing ${label} response at ${columns} columns`);
+  };
+  await waitFor(/Auto >/, "startup");
+  await Bun.sleep(400);
+  send("Fix a typo\r");
+  await waitFor(/Finished on /, "assistant reply");
+  await Bun.sleep(1_200);
+  await sendWait("/auto explain\r", /Tier \d+ for floor \d+/, "explain");
+  await sendWait("/auto feedback solved\r", /Recorded task feedback: solved|No current Auto task to rate/, "feedback");
+  await sendWait("/auto feedback undo\r", /Auto feedback undone|Nothing to undo|No current Auto task to rate/, "feedback undo");
+  await sendWait("/auto learning observe\r", /Auto learning: observe/, "learning");
+  await sendWait("/auto learning off\r", /Auto learning: off/, "learning off");
+  await sendWait("/omp-auto stats\r", /Auto stats · 30d/, "stats");
+  send("\x1b");
+  await Bun.sleep(200);
+  send("\x03\x03");
+  const exited = await Promise.race([child.exited, Bun.sleep(10_000).then(() => {
     child.kill();
     return -1;
   })]);
   try { child.stdin.end(); } catch { /* already closed */ }
   await reader.catch(() => undefined);
-  if (exited !== 0 && exited !== -1) throw new Error(`Inspect TUI exited with ${exited}`);
-  const plain = output.replace(ansi, "").replace(/\r/g, "");
-  if (!/Auto|omp-auto/i.test(plain)) throw new Error(`Inspect TUI produced no Auto surface at ${columns} columns`);
+  if (exited === -1) throw new Error(`Inspect TUI timed out at ${columns} columns`);
+  if (exited !== 0) throw new Error(`Inspect TUI exited with ${exited}`);
 }
 
 if (process.stdin.isTTY) {

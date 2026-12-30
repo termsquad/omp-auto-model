@@ -136,6 +136,10 @@ test("invalid sessions fail with a line number and never echo private content", 
       { name: "empty steps", lines: [JSON.stringify({ ...valid, id: "empty", steps: [] })], line: 1, reason: "too_small" },
       { name: "times", lines: [JSON.stringify({ ...valid, id: "times", steps: [step, { ...step }] })], line: 1, reason: "must increase" },
       { name: "non-finite", lines: [`{"version":1,"id":"bad","family":"edit","steps":[{"at":1e400,"context":{"messages":[{"role":"user","timestamp":1,"content":"${secret}"}]},"available":[0],"windows":[],"expectedFloor":1,"effects":0}]}`], line: 1, reason: "invalid_type" },
+      { name: "private field", lines: [JSON.stringify({ ...valid, id: "field", steps: [{ ...step, context: {
+        messages: [{ role: "user", timestamp: 1, content: "Fix a typo" }],
+        tools: [{ name: "x", description: "x", parameters: { [secret]: { bad: true } } }],
+      } }] })], line: 1, reason: "invalid_union" },
       { name: "json", lines: [`{"secret":"${secret}"`], line: 1, reason: "invalid JSON" },
     ];
     for (const item of cases) {

@@ -1,7 +1,7 @@
 import { expect, test } from "bun:test";
 import { Database } from "bun:sqlite";
 import type { UsageLimit, UsageReport } from "@oh-my-pi/pi-ai/usage";
-import { chmodSync, existsSync, mkdirSync, mkdtempSync, readFileSync, rmSync, statSync, symlinkSync } from "node:fs";
+import { chmodSync, existsSync, linkSync, mkdirSync, mkdtempSync, readFileSync, rmSync, statSync, symlinkSync, writeFileSync } from "node:fs";
 import { join } from "node:path";
 import { build } from "../../bench/fixtures";
 import { policySchema } from "../../src/core/policy";
@@ -25,7 +25,7 @@ function tempDir(prefix: string) {
   return mkdtempSync(join(process.env.HOME!, prefix));
 }
 
-function sampleBatch(taskId: string, callId: string, now = Date.UTC(2026, 0, 5), ordinal = 1): ObservationBatch {
+function sampleBatch(taskId: string, callId: string, now = Date.now(), ordinal = 1): ObservationBatch {
   return {
     task: { taskId, startedAt: now, lastActivityAt: now, rootKind: "edit", complexity: 1, status: "open" },
     calls: [{ callId, taskId, sequence: 1, phase: "intake", effectiveKind: "edit", floor: 1, profile: "auto",
@@ -93,8 +93,14 @@ test("store persists opaque rows, rotates generation and preserves mode", () => 
     expect(store.state()).toEqual({ mode: "off", generation: 3 });
     expect(store.append(sampleBatch(taskId, callId, Date.UTC(2026, 0, 5), 2), 3)).toBe(false);
     store.close();
+    const before = new Database(join(dir, "history.sqlite"));
+    try {
+      expect(before.query<{ count: number }, []>("SELECT COUNT(*) AS count FROM tasks").get()!.count).toBe(1);
+      expect(before.query<{ count: number }, []>("SELECT COUNT(*) AS count FROM attempts").get()!.count).toBe(1);
+    } finally { before.close(); }
     const reopened = new ObservationStore(dir);
     expect(reopened.state()).toEqual({ mode: "off", generation: 3 });
+    expect(reopened.summary().attempts).toBe(1);
     reopened.clear();
     expect(reopened.state()).toEqual({ mode: "off", generation: 4 });
     const nextIdentity = reopened.identity(candidate);
@@ -104,33 +110,38 @@ test("store persists opaque rows, rotates generation and preserves mode", () => 
   } finally { rmSync(dir, { recursive: true, force: true }); }
 });
 
-test("two processes writing the same keys never duplicate rows", () => {
+test("two processes writing the same keys never duplicate rows", async () => {
   const dir = tempDir("obs-proc-");
   const taskId = crypto.randomUUID();
   const callId = crypto.randomUUID();
   try {
+    const init = new ObservationStore(dir);
+    init.close();
     const script = `
       import { ObservationStore } from ${JSON.stringify(join(root, "src/runtime/observations.ts"))};
       const dir = process.env.OBS_DIR;
       const taskId = process.env.OBS_TASK;
       const callId = process.env.OBS_CALL;
       const store = new ObservationStore(dir);
-      const now = Date.UTC(2026, 0, 5);
-      const ok = store.append({
-        task: { taskId, startedAt: now, lastActivityAt: now, rootKind: "edit", complexity: 1, status: "open" },
-        calls: [{ callId, taskId, sequence: 1, phase: "intake", effectiveKind: "edit", floor: 1, profile: "auto",
-          pin: false, source: "local", totalMs: 1 }],
-        attempts: [{ callId, ordinal: 1, purpose: "main", providerId: "b".repeat(64), modelId: "c".repeat(64),
-          effort: "low", billingClass: "subscription", transport: "done", state: "included" }],
-      }, 1);
+      const now = Date.now();
+      let ok = false;
+      for (let attempt = 0; attempt < 200000 && !ok; attempt++) {
+        ok = store.append({
+          task: { taskId, startedAt: now, lastActivityAt: now, rootKind: "edit", complexity: 1, status: "open" },
+          calls: [{ callId, taskId, sequence: 1, phase: "intake", effectiveKind: "edit", floor: 1, profile: "auto",
+            pin: false, source: "local", totalMs: 1 }],
+          attempts: [{ callId, ordinal: 1, purpose: "main", providerId: "b".repeat(64), modelId: "c".repeat(64),
+            effort: "low", billingClass: "subscription", transport: "done", state: "included" }],
+        }, 1);
+      }
       store.close();
       process.exit(ok ? 0 : 1);
     `;
-    for (let index = 0; index < 2; index++) {
-      const child = Bun.spawnSync([process.execPath, "-e", script], { cwd: root,
-        env: { ...process.env, OBS_DIR: dir, OBS_TASK: taskId, OBS_CALL: callId } });
-      expect(child.exitCode).toBe(0);
-    }
+    const children = [0, 1].map(() => Bun.spawn([process.execPath, "-e", script], { cwd: root,
+      env: { ...process.env, OBS_DIR: dir, OBS_TASK: taskId, OBS_CALL: callId }, stdout: "ignore", stderr: "ignore" }));
+    const exits = await Promise.all(children.map(child => child.exited));
+    expect(exits.every(code => code === 0 || code === 1)).toBe(true);
+    expect(exits.filter(code => code === 0).length).toBeGreaterThanOrEqual(1);
     const db = new Database(join(dir, "history.sqlite"));
     try {
       expect(db.query<{ count: number }, []>("SELECT COUNT(*) AS count FROM tasks").get()!.count).toBe(1);
@@ -150,17 +161,17 @@ test("concurrent clear wins over an old batch and contention fails closed withou
     const second = new ObservationStore(dir);
     second.clear();
     expect(second.state().generation).toBe(2);
-    expect(first.append(sampleBatch(taskId, callId, Date.UTC(2026, 0, 5), 2), 1)).toBe(false);
+    expect(first.append(sampleBatch(taskId, callId, Date.now(), 2), 1)).toBe(false);
     const db = new Database(join(dir, "history.sqlite"));
     try {
       expect(db.query<{ count: number }, []>("SELECT COUNT(*) AS count FROM tasks").get()!.count).toBe(0);
       db.run("BEGIN IMMEDIATE");
-      const busy = first.append(sampleBatch(crypto.randomUUID(), crypto.randomUUID(), Date.UTC(2026, 0, 5), 1), 2);
+      const busy = first.append(sampleBatch(crypto.randomUUID(), crypto.randomUUID(), Date.now(), 1), 2);
       expect(busy).toBe(false);
       expect(first.failed).toBe(true);
       db.run("ROLLBACK");
     } finally { db.close(); }
-    expect(first.append(sampleBatch(crypto.randomUUID(), crypto.randomUUID(), Date.UTC(2026, 0, 5), 1), 2)).toBe(true);
+    expect(first.append(sampleBatch(crypto.randomUUID(), crypto.randomUUID(), Date.now(), 1), 2)).toBe(true);
     first.close();
     second.close();
   } finally { rmSync(dir, { recursive: true, force: true }); }
@@ -180,19 +191,66 @@ test("retention purges complete aged and oversized tasks and marks an oversized 
     expect(reopened.append(sampleBatch(crypto.randomUUID(), crypto.randomUUID(), now), reopened.state().generation)).toBe(true);
     reopened.close();
 
+    const oldestTask = crypto.randomUUID();
+    const oldestCall = crypto.randomUUID();
+    const bigTask = crypto.randomUUID();
+    const bigCall = crypto.randomUUID();
     const db = new Database(join(dir, "history.sqlite"));
     try {
       db.run("BEGIN");
       const insertTask = db.query("INSERT INTO tasks VALUES (?, ?, ?, 'edit', 1, NULL, 'ended', 'unknown', 1)");
-      for (let index = 0; index < 10_001; index++) insertTask.run(crypto.randomUUID(), now, now);
+      for (let index = 0; index < 10_001; index++) {
+        const id = index === 0 ? oldestTask : crypto.randomUUID();
+        insertTask.run(id, now + 1000 + index, now + 1000 + index);
+      }
+      db.query(`INSERT INTO calls(call_id, task_id, sequence, phase, effective_kind, floor, profile, pin, source,
+        observation_complete) VALUES (?, ?, 1, 'intake', 'edit', 1, 'auto', 0, 'local', 1)`).run(oldestCall, oldestTask);
+      db.query(`INSERT INTO attempts(call_id, ordinal, purpose, provider_id, model_id, effort, billing_class, transport,
+        state, committed, discarded) VALUES (?, 1, 'main', ?, ?, 'low', 'subscription', 'done', 'included', 0, 0)`)
+        .run(oldestCall, "b".repeat(64), "c".repeat(64));
       db.run("COMMIT");
     } finally { db.close(); }
     const bounded = new ObservationStore(dir);
     bounded.close();
     const verify = new Database(join(dir, "history.sqlite"));
     try {
-      expect(verify.query<{ count: number }, []>("SELECT COUNT(*) AS count FROM tasks").get()!.count).toBeLessThanOrEqual(10_000);
+      expect(verify.query<{ count: number }, []>("SELECT COUNT(*) AS count FROM tasks").get()!.count).toBe(10_000);
+      expect(verify.query<{ count: number }, [string]>("SELECT COUNT(*) AS count FROM tasks WHERE task_id = ?").get(oldestTask)!.count).toBe(0);
+      expect(verify.query<{ count: number }, [string]>("SELECT COUNT(*) AS count FROM calls WHERE call_id = ?").get(oldestCall)!.count).toBe(0);
+      expect(verify.query<{ count: number }, []>("SELECT COUNT(*) AS count FROM attempts").get()!.count).toBe(0);
+      verify.query("INSERT INTO tasks VALUES (?, ?, ?, 'edit', 1, NULL, 'open', 'unknown', 1)").run(bigTask, now + 100_000, now + 100_000);
+      verify.query(`INSERT INTO calls(call_id, task_id, sequence, phase, effective_kind, floor, profile, pin, source,
+        observation_complete) VALUES (?, ?, 1, 'intake', 'edit', 1, 'auto', 0, 'local', 1)`).run(bigCall, bigTask);
+      verify.run("BEGIN");
+      const insertAttempt = verify.query(`INSERT INTO attempts(call_id, ordinal, purpose, provider_id, model_id, effort,
+        billing_class, transport, state, committed, discarded) VALUES (?, ?, 'main', ?, ?, 'low', 'subscription', 'done', 'included', 0, 0)`);
+      for (let ordinal = 1; ordinal <= 49_999; ordinal++) insertAttempt.run(bigCall, ordinal, "b".repeat(64), "c".repeat(64));
+      verify.run("COMMIT");
     } finally { verify.close(); }
+    const oversized = new ObservationStore(dir);
+    const firstCall = crypto.randomUUID();
+    const firstBatch = sampleBatch(bigTask, firstCall, now);
+    firstBatch.calls![0]!.sequence = 2;
+    firstBatch.attempts = [
+      firstBatch.attempts![0]!,
+      { ...firstBatch.attempts![0]!, ordinal: 2 },
+    ];
+    expect(oversized.append(firstBatch, oversized.state().generation)).toBe(true);
+    const secondCall = crypto.randomUUID();
+    const secondBatch = sampleBatch(bigTask, secondCall, now);
+    secondBatch.calls![0]!.sequence = 3;
+    secondBatch.task = { ...secondBatch.task!, observationComplete: true };
+    expect(oversized.append(secondBatch, oversized.state().generation)).toBe(true);
+    oversized.close();
+    const check = new Database(join(dir, "history.sqlite"));
+    try {
+      const task = check.query<{ observation_complete: number }, [string]>(
+        "SELECT observation_complete FROM tasks WHERE task_id = ?").get(bigTask)!;
+      expect(task.observation_complete).toBe(0);
+      expect(check.query<{ count: number }, [string]>("SELECT COUNT(*) AS count FROM calls WHERE call_id = ?").get(firstCall)!.count).toBe(0);
+      expect(check.query<{ count: number }, [string]>("SELECT COUNT(*) AS count FROM calls WHERE call_id = ?").get(secondCall)!.count).toBe(0);
+      expect(check.query<{ count: number }, []>("SELECT COUNT(*) AS count FROM attempts").get()!.count).toBe(49_999);
+    } finally { check.close(); }
   } finally { rmSync(dir, { recursive: true, force: true }); }
 });
 
@@ -207,6 +265,16 @@ test("history rejects symlinks, open permissions, future schemas and unwritable 
     expect(linked.unavailable).toBe(true);
     expect(existsSync(target)).toBe(false);
     linked.close();
+
+    const hardDir = join(base, "hard");
+    mkdirSync(hardDir, { mode: 0o700 });
+    const foreign = join(base, "foreign.sqlite");
+    writeFileSync(foreign, "");
+    chmodSync(foreign, 0o600);
+    linkSync(foreign, join(hardDir, "history.sqlite"));
+    const hard = new ObservationStore(hardDir);
+    expect(hard.unavailable).toBe(true);
+    hard.close();
 
     const futureDir = join(base, "future");
     const future = new ObservationStore(futureDir);
@@ -413,11 +481,13 @@ test("manual, shadow and in-memory sessions never create persistent history", as
   const agentDir = tempDir("obs-offpath-");
   try {
     saveFixturePolicy(agentDir);
-    await sdk("plain", { launcher: true, persist: true, agentDir, model: `${A}/shared`, prompt: "Fix a typo",
-      async afterPrompt(session) { await session.prompt("/auto status"); } });
+    const manual = await sdk("plain", { launcher: true, productRouter: true, persist: true, agentDir, model: `${A}/shared`,
+      prompt: "Fix a typo", async afterPrompt(session) { await session.prompt("/auto status"); } });
+    expect(manual.trace.filter(entry => entry.event === "send")).toHaveLength(1);
     expect(existsSync(historyPath(agentDir))).toBe(false);
-    await sdk("plain", { launcher: true, persist: true, agentDir, model: `${A}/shared`, prompt: "Fix a typo",
-      async beforePrompt(session) { await session.prompt("/auto shadow on"); } });
+    const shadow = await sdk("plain", { launcher: true, productRouter: true, persist: true, agentDir, model: `${A}/shared`,
+      prompt: "Fix a typo", async beforePrompt(session) { await session.prompt("/auto shadow on"); } });
+    expect(shadow.trace.filter(entry => entry.event === "send")).toHaveLength(1);
     expect(existsSync(historyPath(agentDir))).toBe(false);
     const ephemeral = await sdk("plain", { launcher: true, productRouter: true, persist: false, agentDir,
       model: `${A}/shared`, prompt: "Fix a typo",
@@ -426,6 +496,41 @@ test("manual, shadow and in-memory sessions never create persistent history", as
     expect(existsSync(historyPath(agentDir))).toBe(false);
   } finally { rmSync(agentDir, { recursive: true, force: true }); }
 }, 15_000);
+
+test("session-only stats and learning commands neither create nor mutate persistent history", async () => {
+  const agentDir = tempDir("obs-session-only-");
+  try {
+    saveFixturePolicy(agentDir);
+    const first = await sdk("plain", { launcher: true, productRouter: true, persist: false, agentDir, model: `${A}/shared`,
+      prompt: "Fix a typo",
+      async beforePrompt(session) { await session.prompt("/auto on"); },
+      async afterPrompt(session) {
+        await session.prompt("/omp-auto stats");
+        await session.prompt("/omp-auto learning clear");
+        await session.prompt("/omp-auto learning observe");
+      } });
+    expect(first.trace.filter(entry => entry.event === "send")).toHaveLength(1);
+    expect(existsSync(historyPath(agentDir))).toBe(false);
+    const store = new ObservationStore(historyDir(agentDir));
+    const now = Date.now();
+    expect(store.append(sampleBatch(crypto.randomUUID(), crypto.randomUUID(), now), store.state().generation)).toBe(true);
+    const generation = store.state().generation;
+    store.close();
+    const second = await sdk("plain", { launcher: true, productRouter: true, persist: false, agentDir, model: `${A}/shared`,
+      prompt: "Fix a typo",
+      async beforePrompt(session) { await session.prompt("/auto on"); },
+      async afterPrompt(session) {
+        await session.prompt("/omp-auto stats");
+        await session.prompt("/omp-auto learning clear");
+        await session.prompt("/omp-auto learning observe");
+      } });
+    expect(second.trace.filter(entry => entry.event === "send")).toHaveLength(1);
+    const reopened = new ObservationStore(historyDir(agentDir));
+    expect(reopened.summary().attempts).toBe(1);
+    expect(reopened.state().generation).toBe(generation);
+    reopened.close();
+  } finally { rmSync(agentDir, { recursive: true, force: true }); }
+}, 20_000);
 
 test("unavailable history warns once and never changes routing or recreates the database", async () => {
   const agentDir = tempDir("obs-unavailable-");
@@ -467,7 +572,7 @@ test("quota history groups windows, keeps conservative duplicates and observes o
       limit("five", {}, .6, 5 * 3_600_000, base + 3_600_000, { resetLabel: "tick", amount: { used: 40, limit: 100 } }),
       limit("week", {}, .8, 7 * 86_400_000, base + 3 * 86_400_000),
     ])], base);
-    const rows = store.quotaRows(candidate, windows);
+    const rows = store.quotaRows(candidate, windows, base);
     expect(rows).toHaveLength(2);
     expect(rows.find(row => row.durationMs === 5 * 3_600_000)).toMatchObject({
       unit: "percent", scopeClass: "provider", remainingMin: .6, windowsCurrent: 1, windowsExhausted: 0,
@@ -481,31 +586,31 @@ test("quota history groups windows, keeps conservative duplicates and observes o
       limit("plan", { accountId: "one" }, .8, 3_600_000, base + 3_600_000),
       limit("plan", { accountId: "two" }, .2, 3_600_000, base + 3_600_000),
     ])], base);
-    const accountRows = store.quotaRows(candidate, accounts);
+    const accountRows = store.quotaRows(candidate, accounts, base);
     expect(accountRows).toHaveLength(1);
     expect(accountRows[0]).toMatchObject({ scopeClass: "account", remainingMin: .2, windowsCurrent: 2,
       used: null, limit: null, deltaState: "unknown" });
 
     const shared = normalizeQuota([report([
       limit("plan", { sharedGroup: "group", modelId: "m1" }, .7, 3_600_000, base + 3_600_000),
-      limit("plan", { sharedGroup: "group", modelId: "m2" }, .7, 3_600_000, base + 3_600_000),
+      limit("plan", { sharedGroup: "group", modelId: "m2" }, .2, 3_600_000, base + 3_600_000),
     ])], base);
-    const sharedRows = store.quotaRows(candidate, shared);
+    const sharedRows = store.quotaRows(candidate, shared, base);
     expect(sharedRows).toHaveLength(1);
-    expect(sharedRows[0]).toMatchObject({ scopeClass: "shared", windowsCurrent: 1 });
+    expect(sharedRows[0]).toMatchObject({ scopeClass: "shared", windowsCurrent: 1, remainingMin: .2 });
 
     const providerWindow = (remaining: number, at: number, extra: Partial<QuotaWindow> = {}): QuotaWindow => ({
       scope: { provider: "replay" }, fetchedAt: at, remaining, resetsAt: base + 3_600_000,
       durationMs: 3_600_000, exhausted: false, unit: "percent", resetKind: "unspecified", ...extra,
     });
-    const first = store.quotaRows(candidate, [providerWindow(.8, base)]);
+    const first = store.quotaRows(candidate, [providerWindow(.8, base)], base);
     expect(first[0]!.deltaState).toBe("unknown");
     expect(store.append({ quota: first }, store.state().generation)).toBe(true);
-    const second = store.quotaRows(candidate, [providerWindow(.5, base + 60_000)]);
+    const second = store.quotaRows(candidate, [providerWindow(.5, base + 60_000)], base + 60_000);
     expect(second[0]!.deltaState).toBe("known");
     expect(second[0]!.deltaRemaining).toBeCloseTo(.3, 6);
     expect(store.append({ quota: second }, store.state().generation)).toBe(true);
-    const duplicate = store.quotaRows(candidate, [providerWindow(.4, base + 60_000)]);
+    const duplicate = store.quotaRows(candidate, [providerWindow(.4, base + 60_000)], base + 60_000);
     expect(duplicate[0]!.deltaState).toBe("unknown");
     expect(store.append({ quota: duplicate }, store.state().generation)).toBe(true);
     const stored = new Database(join(dir, "history.sqlite"));
@@ -515,13 +620,22 @@ test("quota history groups windows, keeps conservative duplicates and observes o
         .get(3_600_000)!;
       expect(row).toEqual({ remaining_min: .4, delta_state: "unknown", delta_remaining: null });
     } finally { stored.close(); }
-    expect(store.quotaRows(candidate, [providerWindow(.9, base + 120_000)])[0]!.deltaState).toBe("unknown");
-    expect(store.quotaRows(candidate, [providerWindow(.2, base + 180_000, { resetKind: "incremental" })])[0]!.deltaState).toBe("unknown");
-    const unitChanged = store.quotaRows(candidate, [providerWindow(.3, base + 240_000, { unit: "tokens" })]);
+    expect(store.quotaRows(candidate, [providerWindow(.9, base + 120_000)], base + 120_000)[0]!.deltaState).toBe("unknown");
+    expect(store.quotaRows(candidate, [providerWindow(.2, base + 180_000, { resetKind: "incremental" })], base + 180_000)[0]!.deltaState).toBe("unknown");
+    const unitChanged = store.quotaRows(candidate, [providerWindow(.3, base + 240_000, { unit: "tokens" })], base + 240_000);
     expect(unitChanged[0]).toMatchObject({ unit: "tokens", deltaState: "unknown" });
+    const stale = store.quotaRows(candidate, [providerWindow(.5, base - 600_000)], base + 240_000);
+    expect(stale[0]).toMatchObject({ remainingMin: null, windowsUnknown: 1 });
+    const oldGeneration = store.state().generation;
+    const pending = store.quotaRows(candidate, [providerWindow(.4, base + 360_000)], base + 360_000);
+    store.clear();
+    expect(store.append({ quota: pending }, oldGeneration)).toBe(false);
+    const afterClear = store.quotaRows(candidate, [providerWindow(.3, base + 420_000)], base + 420_000);
+    expect(afterClear[0]!.deltaState).toBe("unknown");
+    expect(store.append({ quota: afterClear }, store.state().generation)).toBe(true);
     store.close();
     const reloaded = new ObservationStore(dir);
-    expect(reloaded.quotaRows(candidate, [providerWindow(.1, base + 300_000)])[0]!.deltaState).toBe("unknown");
+    expect(reloaded.quotaRows(candidate, [providerWindow(.1, base + 300_000)], base + 300_000)[0]!.deltaState).toBe("unknown");
     reloaded.close();
   } finally { rmSync(dir, { recursive: true, force: true }); }
 });
@@ -539,7 +653,6 @@ test("stats compute paired metrics, fallback ratio and cost per solved task with
     const keyA = "a".repeat(64);
     const keyB = "b".repeat(64);
     const providerId = "c".repeat(64);
-    const modelId = "d".repeat(64);
     const task = (taskId: string, rating: "solved" | "failed" | "unknown"): ObservationTask => ({
       taskId, startedAt: now, lastActivityAt: now, rootKind: "edit", complexity: 1,
       status: "ended", rating, observationComplete: true,
@@ -551,7 +664,7 @@ test("stats compute paired metrics, fallback ratio and cost per solved task with
       effective: { key: effective, effort: "low" as const, tier: 2 as const }, observationComplete: true,
     });
     const attempt = (callId: string, ordinal: number, transport: "done" | "error", micro: number | null,
-      state: "settled" | "uncertain") => ({
+      state: "settled" | "uncertain", modelId = keyA) => ({
       callId, ordinal, purpose: "main" as const, providerId, modelId, effort: "low" as const,
       billingClass: "subscription" as const, transport, ...(transport === "error" ? { cause: "quota" as const } : { stopReason: "stop" as const }),
       firstDeltaMs: 100, totalMs: 1100, inputTokens: 100, outputTokens: 50, cacheReadTokens: 20, cacheWriteTokens: 0,
@@ -564,7 +677,7 @@ test("stats compute paired metrics, fallback ratio and cost per solved task with
       signals: [{ callId: call1, kind: "solved", result: "solved", day: Math.floor(now / 86_400_000),
         rating: "solved", at: now, author: call1 }] }, generation)).toBe(true);
     expect(store.append({ task: task(task2, "failed"), calls: [call(call2, task2, keyB)],
-      attempts: [attempt(call2, 1, "error", 10_000, "settled"), attempt(call2, 2, "done", 10_000, "settled")],
+      attempts: [attempt(call2, 1, "error", 10_000, "settled"), attempt(call2, 2, "done", 10_000, "settled", keyB)],
       signals: [{ callId: call2, kind: "failed", result: "failed", day: Math.floor(now / 86_400_000),
         rating: "failed", at: now, author: call2 }] }, generation)).toBe(true);
     expect(store.append({ task: task(task3, "unknown") }, generation)).toBe(true);
@@ -588,6 +701,66 @@ test("stats compute paired metrics, fallback ratio and cost per solved task with
     expect(uncertain).toContain("Cost per solved task: unknown");
     expect(uncertain).toContain("known subtotal $0.060000");
     expect(uncertain).toContain("1 unknown charges");
+  } finally { rmSync(dir, { recursive: true, force: true }); }
+});
+
+test("stats count fallback from ordered attempts and exclude unlabeled auxiliary charges", () => {
+  const dir = tempDir("obs-stats-extra-");
+  try {
+    const store = new ObservationStore(dir);
+    const now = Date.now();
+    const keyA = "a".repeat(64);
+    const keyB = "b".repeat(64);
+    const providerId = "c".repeat(64);
+    const task = (taskId: string, rating: "solved" | "failed" | "unknown", complete = true): ObservationTask => ({
+      taskId, startedAt: now, lastActivityAt: now, rootKind: "edit", complexity: 1,
+      status: "ended", rating, observationComplete: complete,
+    });
+    const call = (callId: string, taskId: string, effective: string | null, sequence: number) => ({
+      callId, taskId, sequence, phase: "intake" as const, effectiveKind: "edit" as const, floor: 1 as const,
+      profile: "auto" as const, pin: false, source: "local" as const, classificationMs: 0, quotaMs: 0,
+      selectionMs: 5, totalMs: 10, base: { key: keyA, effort: "low" as const, tier: 2 as const },
+      ...(effective ? { effective: { key: effective, effort: "low" as const, tier: 2 as const } } : {}),
+      observationComplete: true,
+    });
+    const attempt = (callId: string, ordinal: number, transport: "done" | "error", micro: number | null,
+      purpose: "main" | "judge" = "main", modelId = keyA) => ({
+      callId, ordinal, purpose, providerId, modelId, effort: "low" as const, billingClass: "subscription" as const,
+      transport, ...(transport === "error" ? { cause: "quota" as const } : { stopReason: "stop" as const }),
+      firstDeltaMs: 100, totalMs: 1100, inputTokens: 100, outputTokens: 50, cacheReadTokens: 20, cacheWriteTokens: 0,
+      expectedMicroUsd: micro ?? 0, ...(micro !== null ? { settledMicroUsd: micro } : {}),
+      state: micro === null ? "uncertain" as const : "settled" as const, committed: false, discarded: false,
+    });
+    const generation = store.state().generation;
+    const t1 = crypto.randomUUID(), t2 = crypto.randomUUID(), t3 = crypto.randomUUID();
+    const c1 = crypto.randomUUID(), c2 = crypto.randomUUID(), c3 = crypto.randomUUID();
+    expect(store.append({ task: task(t1, "solved"), calls: [call(c1, t1, keyA, 1)],
+      attempts: [attempt(c1, 1, "done", 40_000)] }, generation)).toBe(true);
+    expect(store.append({ task: task(t2, "failed"), calls: [call(c2, t2, keyB, 1)],
+      attempts: [attempt(c2, 1, "error", 10_000), attempt(c2, 2, "done", 10_000)] }, generation)).toBe(true);
+    expect(store.append({ task: task(t3, "unknown"), calls: [call(c3, t3, null, 1)],
+      attempts: [attempt(c3, 1, "done", 90_000, "judge")] }, generation)).toBe(true);
+    store.close();
+    const report = computeStats(dir, "30d", id => id, id => id, now);
+    const overview = report.overview.join("\n");
+    expect(overview).toContain("Cost per solved task: $0.060000");
+    expect(overview).toContain("Fallback: 0/2 inferences sent");
+    expect(overview).toContain("Auxiliary judge: 1");
+    expect(report.routing.find(row => row.key === "latency")!.detail).toContain("Ranking latency p50: 5.0 ms");
+
+    const incompleteDir = tempDir("obs-stats-incomplete-");
+    try {
+      const incomplete = new ObservationStore(incompleteDir);
+      const incompleteTask = crypto.randomUUID();
+      const incompleteCall = crypto.randomUUID();
+      expect(incomplete.append({ task: task(incompleteTask, "solved", false),
+        calls: [call(incompleteCall, incompleteTask, keyA, 1)],
+        attempts: [attempt(incompleteCall, 1, "done", 40_000)] }, incomplete.state().generation)).toBe(true);
+      incomplete.close();
+      const incompleteReport = computeStats(incompleteDir, "30d", id => id, id => id, now).overview.join("\n");
+      expect(incompleteReport).toContain("Cost per solved task: unknown");
+      expect(incompleteReport).toContain("incomplete observations");
+    } finally { rmSync(incompleteDir, { recursive: true, force: true }); }
   } finally { rmSync(dir, { recursive: true, force: true }); }
 });
 

@@ -1,5 +1,6 @@
 import { parseArgs } from "node:util";
 import { readFileSync } from "node:fs";
+import { isDeepStrictEqual } from "node:util";
 import { z } from "zod";
 import type { Context, Model } from "@oh-my-pi/pi-ai";
 import { deriveCall, measureContext, selectRoutes, type ContextLimits, type Route, type SelectionState, type Tier } from "../src/core/decision";
@@ -18,6 +19,10 @@ if (args.mode !== "replay" || !args.input || !Number.isInteger(seed)) {
 
 const scalar = z.union([z.string(), z.number().finite(), z.boolean(), z.null()]);
 const flat = z.record(z.string(), scalar);
+const safeIssuePath = new Set(["version", "id", "family", "steps", "at", "context", "available", "windows",
+  "expectedFloor", "effects", "messages", "role", "timestamp", "content", "provider", "api", "model",
+  "stopReason", "toolCallId", "toolName", "isError", "tools", "name", "description", "parameters",
+  "systemPrompt", "scope", "fetchedAt", "remaining", "resetsAt", "durationMs", "exhausted", "unit", "id"]);
 const textBlock = z.strictObject({ type: z.literal("text"), text: z.string().max(50_000) });
 const imageBlock = z.strictObject({ type: z.literal("image"), mimeType: z.literal("image/png"), data: z.string().max(256) });
 const contentBlock = z.union([textBlock, imageBlock]);
@@ -115,7 +120,9 @@ function readSessions(path: string): Session[] {
     const parsed = sessionSchema.safeParse(raw);
     if (!parsed.success) {
       const issue = parsed.error.issues[0];
-      invalid(line, `${issue?.path.join(".") || "session"} ${issue?.code ?? "invalid"}`);
+      const safePath = issue?.path.map(segment => typeof segment === "number" ? String(segment)
+        : typeof segment === "string" && safeIssuePath.has(segment) ? segment : "field").join(".") || "session";
+      invalid(line, `${safePath} ${issue?.code ?? "invalid"}`);
     }
     const session = parsed.data;
     if (seen.has(session.id)) invalid(line, "duplicate session id");
@@ -176,15 +183,34 @@ function runSession(session: Session) {
     if (input.need.floor !== item.expectedFloor) invalid(session.line, `step ${index + 1} expected floor mismatch`);
     const measured = measureContext(input);
     const dynamic = (arm: string) => {
-      const route = selectRoutes({ ...input, previous: previous[arm] }, measured)[0];
-      if (!route) { previous[arm] = undefined; return { selected: null, effort: null, blocked: true }; }
+      const rejected = new Map<string, string>();
+      const routes = selectRoutes({ ...input, previous: previous[arm],
+        reject: (key, reason) => rejected.set(key, reason) }, measured);
+      const snapshot = {
+        routes: routes.map(route => ({
+          key: route.key, effort: route.effort, tier: route.tier, score: route.score,
+          outputFit: route.outputFit, outputLimit: route.outputLimit, expectedUsd: route.expectedUsd,
+          retained: route.retained ?? null, dimensions: route.dimensions,
+          quota: { mode: route.quota.mode, admitted: route.quota.admitted, score: route.quota.score,
+            remaining: route.quota.remaining ?? null, resetsAt: route.quota.resetsAt ?? null,
+            credentialId: route.quota.credentialId ?? null },
+        })),
+        rejected: [...rejected.entries()].sort(([a], [b]) => a.localeCompare(b)),
+      };
+      const route = routes[0];
+      if (!route) { previous[arm] = undefined; return { result: { selected: null, effort: null, blocked: true }, snapshot }; }
       previous[arm] = { key: route.key, held: previous[arm]?.key === route.key ? previous[arm]!.held + 1 : 0, effort: route.effort };
-      return { selected: route.key, effort: route.effort, blocked: false };
+      return { result: { selected: route.key, effort: route.effort, blocked: false }, snapshot };
     };
+    const baseDynamic = dynamic("base");
+    const candidateDynamic = dynamic("candidate");
+    if (!isDeepStrictEqual(baseDynamic.snapshot, candidateDynamic.snapshot)) {
+      invalid(session.line, `step ${index + 1} selector parity mismatch`);
+    }
     const rotate = rotation.length ? rotation[(index + rotationOffset) % rotation.length] : undefined;
     steps.push([
-      { ...dynamic("base"), floor: input.need.floor, observed_path_only: false },
-      { ...dynamic("candidate"), floor: input.need.floor, observed_path_only: false },
+      { ...baseDynamic.result, floor: input.need.floor, observed_path_only: false },
+      { ...candidateDynamic.result, floor: input.need.floor, observed_path_only: false },
       { ...fixedResult(economy, measured, item), floor: input.need.floor, observed_path_only: false },
       { ...fixedResult(capable, measured, item), floor: input.need.floor, observed_path_only: false },
       { ...fixedResult(rotate, measured, item), floor: input.need.floor, observed_path_only: false },

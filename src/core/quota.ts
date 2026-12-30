@@ -1,5 +1,6 @@
 import type { UsageAmount, UsageReport, UsageScope } from "@oh-my-pi/pi-ai/usage";
 
+const DAY = 86_400_000;
 export interface QuotaWindow {
   scope: UsageScope;
   fetchedAt: number;
@@ -11,6 +12,8 @@ export interface QuotaWindow {
   resetKind?: "incremental" | "unspecified";
   used?: number;
   limit?: number;
+  /** Resolved window identity from the report, kept in memory for aggregation. */
+  windowId?: string;
 }
 export interface QuotaDecision {
   mode: "confirmed" | "stale" | "unknown" | "exhausted";
@@ -54,27 +57,34 @@ export function normalizeQuota(reports: readonly UsageReport[], now: number): Qu
       const { resetsAt, durationMs } = limit.window ?? {};
       const validWindow = (durationMs === undefined || (Number.isFinite(durationMs) && durationMs > 0)) &&
         (resetsAt === undefined || (Number.isFinite(resetsAt) && resetsAt >= 0));
-      const measured = limit.status === "exhausted" ? { remaining: 0 } : limit.amount ? amountOf(limit.amount) : undefined;
+      const amountReading = limit.amount ? amountOf(limit.amount) : undefined;
+      const measured = limit.status === "exhausted" ? { ...(amountReading ?? {}), remaining: 0 } : amountReading;
       // Keep unverifiable windows in scope. An undated sample cannot
       // supersede a dated exhaustion or be superseded by a positive balance.
       const reading = dated && validWindow && (limit.status !== "unknown" || measured?.remaining === 0) ? measured : undefined;
       const remaining = reading?.remaining;
       const resetKind: QuotaWindow["resetKind"] = typeof limit.window?.resetLabel === "string" && limit.window.resetLabel.trim().length > 0
         ? "incremental" : "unspecified";
+      const rawWindowId = scope.windowId ?? limit.window?.id ?? durationMs ?? limit.id;
+      const windowId = rawWindowId === undefined ? undefined : String(rawWindowId);
       const key = JSON.stringify([scope.provider, scope.orgId, scope.projectId,
-        scope.accountId, scope.modelId, scope.tier, scope.sharedGroup,
-        scope.windowId ?? limit.window?.id ?? durationMs ?? limit.id, limit.amount?.unit, dated]);
+        scope.accountId, scope.modelId, scope.tier, scope.sharedGroup, windowId, limit.amount?.unit, dated]);
       const readings = remaining === undefined ? unknown : groups;
       const previous = readings.get(key);
       const fetchedAt = dated ? report.fetchedAt : now;
       if (previous && (previous.fetchedAt > fetchedAt || (previous.fetchedAt === fetchedAt &&
-          (remaining === undefined || previous.remaining! <= remaining)))) continue;
+          (remaining === undefined || previous.remaining! <= remaining)))) {
+        if (previous.fetchedAt === fetchedAt && resetKind === "incremental" && previous.resetKind !== "incremental") {
+          readings.set(key, { ...previous, resetKind: "incremental" });
+        }
+        continue;
+      }
       readings.set(key, { scope, fetchedAt, remaining, exhausted: remaining === 0,
         resetsAt: validWindow ? resetsAt : undefined, durationMs: validWindow ? durationMs : undefined,
         ...(typeof limit.amount?.unit === "string" ? { unit: limit.amount.unit } : {}),
         resetKind: previous && previous.fetchedAt === fetchedAt && previous.resetKind === "incremental" ? "incremental" : resetKind,
         ...(reading?.used !== undefined ? { used: reading.used } : {}),
-        ...(reading?.limit !== undefined ? { limit: reading.limit } : {}) });
+        ...(reading?.limit !== undefined ? { limit: reading.limit } : {}), windowId });
     }
   }
   // Only a newer valid measurement of this same window can clear uncertainty.
@@ -111,8 +121,9 @@ export function quotaFor(windows: readonly QuotaWindow[], route: { provider: str
     if ((record.resetsAt !== undefined && record.resetsAt <= now) || now - record.fetchedAt > 300_000) { stale = true; continue; }
     const remaining = record.remaining;
     if (remaining === 0) return { mode: "exhausted", score: 0, admitted: false, remaining, resetsAt: record.resetsAt };
-    const fractionToReset = record.durationMs && record.resetsAt !== undefined
-      ? Math.max(0.05, Math.min(1, (record.resetsAt - now) / record.durationMs)) : 1;
+    const duration = record.durationMs ?? (record.resetsAt === undefined ? undefined : 30 * DAY);
+    const fractionToReset = duration && record.resetsAt !== undefined
+      ? Math.max(0.05, Math.min(1, (record.resetsAt - now) / duration)) : 1;
     const pace = Math.max(0, (remaining - threshold) / (1 - threshold)) / fractionToReset;
     const admitted = !strict || remaining > threshold;
     const decision: QuotaDecision = { mode: "confirmed", score: pace / (1 + pace), admitted, remaining, resetsAt: record.resetsAt };

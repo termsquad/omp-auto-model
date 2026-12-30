@@ -3,7 +3,7 @@ import { mkdtempSync, rmSync } from "node:fs";
 import { join } from "node:path";
 import { build } from "../../bench/fixtures";
 import { ObservationStore } from "../../src/runtime/observations";
-import { computeStats } from "../../src/ui/stats";
+import { computeStats, statsNameMaps } from "../../src/ui/stats";
 import { A, ALIAS, B } from "../fixtures/omp-contract";
 import { sdk } from "../fixtures/sdk-contract";
 
@@ -40,10 +40,17 @@ test("stats resolve currently authorized model names and mark retired destinatio
         effort: "low", billingClass: "subscription", transport: "done", stopReason: "stop", totalMs: 1, state: "included" }],
     }, store.state().generation)).toBe(true);
     store.close();
-    const current = computeStats(dir, "30d", id => id === ids.model ? "current/model" : `Former model ${id.slice(0, 8)}`,
-      id => id === ids.provider ? "current-provider" : `Former provider ${id.slice(0, 8)}`, now);
-    expect(current.models[0]!.label).toContain("current/model");
-    expect(current.providers[0]!.label).toContain("current-provider");
+    const names = new ObservationStore(dir);
+    try {
+      const authorized = statsNameMaps(names, [candidate]);
+      const current = computeStats(dir, "30d", authorized.model, authorized.provider, now);
+      expect(current.models[0]!.label).toContain(candidate.key);
+      expect(current.providers[0]!.label).toContain(candidate.model.provider);
+      const retired = statsNameMaps(names, []);
+      const retiredReport = computeStats(dir, "30d", retired.model, retired.provider, now);
+      expect(retiredReport.models[0]!.label).toContain("Former model");
+      expect(retiredReport.providers[0]!.label).toContain("Former provider");
+    } finally { names.close(); }
     const retired = computeStats(dir, "30d", undefined, undefined, now);
     expect(retired.models[0]!.label).toContain("Former model");
     expect(retired.providers[0]!.label).toContain("Former provider");

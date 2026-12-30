@@ -247,7 +247,7 @@ test("recovery shares the hard cap, but ordinary calls and judgments cannot spen
   } finally { peer.close(); ledger.close(); rmSync(directory, { recursive: true, force: true }); }
 });
 
-test("quota windows preserve units, reset kind and coherent used/limit without extrapolating a month", () => {
+test("quota windows preserve units, reset kind and coherent used/limit while keeping live duration fallback", () => {
   const now = Date.UTC(2026, 0, 5);
   const report: UsageReport = { provider: A, fetchedAt: now, limits: [{
     id: "five", label: "Five hours", scope: { provider: A }, window: { id: "five", label: "Five hours",
@@ -261,14 +261,14 @@ test("quota windows preserve units, reset kind and coherent used/limit without e
   const windows = normalizeQuota([report], now);
   expect(windows).toHaveLength(2);
   const five = windows.find(window => window.durationMs === 5 * 3_600_000)!;
-  expect(five).toMatchObject({ unit: "percent", resetKind: "incremental", used: 40, limit: 100, remaining: .6 });
+  expect(five).toMatchObject({ unit: "percent", resetKind: "incremental", used: 40, limit: 100, remaining: .6, windowId: "five" });
   const week = windows.find(window => window.durationMs === 7 * 86_400_000)!;
   expect(week).toMatchObject({ unit: "requests", resetKind: "unspecified", remaining: .8 });
   expect(week.used).toBeUndefined();
   const route = { provider: A, modelId: "shared" };
   const noDuration = quotaFor([{ scope: { provider: A }, fetchedAt: now, remaining: .5,
     resetsAt: now + 10 * 86_400_000, exhausted: false }], route, now, { reservePct: 0, reserveMode: "soft" });
-  expect(noDuration.score).toBeCloseTo(.5 / 1.5, 6);
+  expect(noDuration.score).toBeCloseTo(.6, 6);
   const incremental = quotaFor([{ scope: { provider: A }, fetchedAt: now, remaining: .5,
     resetsAt: now + 10 * 86_400_000, durationMs: 30 * 86_400_000, resetKind: "incremental", exhausted: false }],
   route, now, { reservePct: 0, reserveMode: "soft" });

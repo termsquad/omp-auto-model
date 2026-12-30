@@ -44,16 +44,29 @@ function toolContext(message: AssistantMessage, id: string, name: string, conten
 class FakeHost implements OutcomeHost {
   signals: ObservationSignal[] = [];
   rating: ObservationRating = "unknown";
+  fail = false;
   activeTask: { taskId: string; generation: number } | undefined = { taskId: "task-1", generation: 1 };
   active() { return this.activeTask; }
-  emit(signals: readonly ObservationSignal[]) { this.signals.push(...signals); }
+  emit(signals: readonly ObservationSignal[]) {
+    if (this.fail) return false;
+    this.signals.push(...signals);
+    return true;
+  }
   deleteSignals(entries: readonly { callId: string; kind: ObservationSignalKind }[]) {
+    if (this.fail) return false;
     this.signals = this.signals.filter(signal => !entries.some(entry => entry.callId === signal.callId && entry.kind === signal.kind));
+    return true;
   }
   deleteTaskSignals(_taskId: string, kinds: readonly ObservationSignalKind[]) {
+    if (this.fail) return false;
     this.signals = this.signals.filter(signal => !kinds.includes(signal.kind));
+    return true;
   }
-  setTaskRating(rating: ObservationRating) { this.rating = rating; }
+  setTaskRating(rating: ObservationRating) {
+    if (this.fail) return false;
+    this.rating = rating;
+    return true;
+  }
 }
 
 const fakeSession = { sessionId: "session-1" } as unknown as AgentSession;
@@ -115,7 +128,7 @@ test("tool evidence waits for a mutation, attributes repair to its author and ne
   observe(tracker, green, "c2", "check", result("c2", "check", false, "All checks passed"));
   turnEnd(tracker, green, [result("c2", "check", false, "All checks passed")]);
   expect(host.signals.filter(signal => signal.kind === "repair")).toEqual([
-    expect.objectContaining({ callId: "call-3", result: "repaired", ordinalStart: 2, ordinalEnd: 4 }),
+    expect.objectContaining({ callId: "call-1", author: "call-3", result: "repaired", ordinalStart: 3, ordinalEnd: 5 }),
   ]);
   expect(host.signals.filter(signal => signal.kind === "check_pass")).toEqual([
     expect.objectContaining({ callId: "call-3", result: "pass" }),
@@ -249,6 +262,146 @@ test("feedback replaces votes, undo removes only the last rating and keeps objec
   expect(host.signals.filter(signal => signal.kind === "avoid")).toHaveLength(1);
   expect(tracker.feedback("undo")).toBe("Auto feedback undone.");
   expect(host.signals.filter(signal => signal.kind === "avoid")).toEqual([]);
+});
+
+test("generic check errors, service bash runs and final incomplete results never count as verification", () => {
+  const host = new FakeHost();
+  const tracker = new OutcomeTracker(host);
+  const generic = assistant([{ id: "g1", name: "check" }]);
+  deliver(tracker, generic, "call-1", 1);
+  observe(tracker, generic, "g1", "check", result("g1", "check", true, "configuration file missing"));
+  turnEnd(tracker, generic, [result("g1", "check", true, "configuration file missing")]);
+  expect(host.signals).toEqual([]);
+
+  const service = assistant([{ id: "s1", name: "bash" }]);
+  deliver(tracker, service, "call-2", 2);
+  observe(tracker, service, "s1", "bash", result("s1", "bash", false, "PASS", { service: { name: "dev" } }),
+    { command: "bun test" });
+  turnEnd(tracker, service, [result("s1", "bash", false, "PASS", { service: { name: "dev" } })]);
+  expect(host.signals).toEqual([]);
+
+  const write = assistant([{ id: "w1", name: "write" }]);
+  deliver(tracker, write, "call-3", 3);
+  observe(tracker, write, "w1", "write", result("w1", "write", false, "written"));
+  turnEnd(tracker, write, [result("w1", "write", false, "written")]);
+  const check = assistant([{ id: "c1", name: "check" }]);
+  deliver(tracker, check, "call-4", 4);
+  observe(tracker, check, "c1", "check", result("c1", "check", false, "PASS"));
+  const incomplete = result("c1", "check", false, "PASS", { outputIncomplete: true });
+  turnEnd(tracker, check, [incomplete]);
+  expect(host.signals.some(signal => signal.kind === "check_pass")).toBe(false);
+});
+
+test("validation results without afterToolCall hooks and incomplete mutation batches abstain safely", () => {
+  const host = new FakeHost();
+  const tracker = new OutcomeTracker(host);
+  const invalid = assistant([{ id: "v1", name: "write" }]);
+  deliver(tracker, invalid, "call-1", 1);
+  turnEnd(tracker, invalid, [result("v1", "write", true, 'Validation failed for tool "write": missing path')]);
+  expect(host.signals.map(signal => signal.kind)).toEqual(["invocation_error"]);
+
+  host.signals = [];
+  const write = assistant([{ id: "w1", name: "write" }]);
+  deliver(tracker, write, "call-2", 2);
+  observe(tracker, write, "w1", "write", result("w1", "write", false, "written"));
+  turnEnd(tracker, write, [result("w1", "write", false, "written")]);
+  const check = assistant([{ id: "c1", name: "check" }]);
+  deliver(tracker, check, "call-3", 3);
+  observe(tracker, check, "c1", "check", result("c1", "check", false, "PASS"));
+  turnEnd(tracker, check, [result("c1", "check", false, "PASS")]);
+  expect(host.signals.some(signal => signal.kind === "check_pass")).toBe(true);
+  const later = assistant([{ id: "w2", name: "write" }]);
+  deliver(tracker, later, "call-4", 4);
+  observe(tracker, later, "w2", "write", result("w2", "write", false, "written"));
+  turnEnd(tracker, later, []);
+  expect(host.signals.some(signal => signal.kind === "check_pass")).toBe(false);
+  tracker.agentEnd(fakeSession);
+  expect(host.signals.some(signal => signal.kind === "clean")).toBe(false);
+});
+
+test("repairs keep the original failed block, interval and first failure across attempts", () => {
+  const host = new FakeHost();
+  const tracker = new OutcomeTracker(host);
+  const write = assistant([{ id: "w1", name: "write" }]);
+  deliver(tracker, write, "call-1", 2);
+  observe(tracker, write, "w1", "write", result("w1", "write", false, "written"));
+  turnEnd(tracker, write, [result("w1", "write", false, "written")]);
+  const red = assistant([{ id: "c1", name: "check" }]);
+  deliver(tracker, red, "call-2", 3);
+  observe(tracker, red, "c1", "check", result("c1", "check", true, "AssertionError: expected 2 got 1"));
+  turnEnd(tracker, red, [result("c1", "check", true, "AssertionError: expected 2 got 1")]);
+  const repair1 = assistant([{ id: "w2", name: "write" }]);
+  deliver(tracker, repair1, "call-3", 4);
+  observe(tracker, repair1, "w2", "write", result("w2", "write", false, "written"));
+  turnEnd(tracker, repair1, [result("w2", "write", false, "written")]);
+  const redAgain = assistant([{ id: "c2", name: "check" }]);
+  deliver(tracker, redAgain, "call-4", 5);
+  observe(tracker, redAgain, "c2", "check", result("c2", "check", true, "AssertionError: expected 2 got 1"));
+  turnEnd(tracker, redAgain, [result("c2", "check", true, "AssertionError: expected 2 got 1")]);
+  const repair2 = assistant([{ id: "w3", name: "write" }]);
+  deliver(tracker, repair2, "call-5", 6);
+  observe(tracker, repair2, "w3", "write", result("w3", "write", false, "written"));
+  turnEnd(tracker, repair2, [result("w3", "write", false, "written")]);
+  const green = assistant([{ id: "c3", name: "check" }]);
+  deliver(tracker, green, "call-6", 7);
+  observe(tracker, green, "c3", "check", result("c3", "check", false, "PASS"));
+  turnEnd(tracker, green, [result("c3", "check", false, "PASS")]);
+  expect(host.signals.filter(signal => signal.kind === "first_check_failed")).toHaveLength(1);
+  expect(host.signals.filter(signal => signal.kind === "repair")).toEqual([
+    expect.objectContaining({ callId: "call-1", author: "call-5", ordinalStart: 3, ordinalEnd: 7 }),
+  ]);
+});
+
+test("effort-only changes do not emit physical switches and bash check identity includes cwd", () => {
+  const host = new FakeHost();
+  const tracker = new OutcomeTracker(host);
+  deliver(tracker, assistant([], "stop", "one"), "call-1", 1, { effort: "low", tier: 2 });
+  const sink = deliver(tracker, assistant([], "stop", "two"), "call-2", 2, { effort: "high", tier: 2 });
+  expect(sink.map(signal => signal.kind)).toContain("escalation");
+  expect(sink.map(signal => signal.kind)).not.toContain("switch");
+
+  host.signals = [];
+  const write = assistant([{ id: "w1", name: "write" }]);
+  deliver(tracker, write, "call-3", 3);
+  observe(tracker, write, "w1", "write", result("w1", "write", false, "written"));
+  turnEnd(tracker, write, [result("w1", "write", false, "written")]);
+  const red = assistant([{ id: "c1", name: "bash" }]);
+  deliver(tracker, red, "call-4", 4);
+  const redResult = result("c1", "bash", true, "AssertionError: bad", { exitCode: 1, cwd: "/repo/a" });
+  observe(tracker, red, "c1", "bash", redResult, { command: "bun test" });
+  turnEnd(tracker, red, [redResult]);
+  const repair = assistant([{ id: "w2", name: "write" }]);
+  deliver(tracker, repair, "call-5", 5);
+  observe(tracker, repair, "w2", "write", result("w2", "write", false, "written"));
+  turnEnd(tracker, repair, [result("w2", "write", false, "written")]);
+  const green = assistant([{ id: "c2", name: "bash" }]);
+  deliver(tracker, green, "call-6", 6);
+  const greenResult = result("c2", "bash", false, "5 passed", { exitCode: 0, cwd: "/repo/b" });
+  observe(tracker, green, "c2", "bash", greenResult, { command: "bun test" });
+  turnEnd(tracker, green, [greenResult]);
+  expect(host.signals.some(signal => signal.kind === "repair")).toBe(false);
+});
+
+test("undo removes active superseded votes, reopening keeps preferences and persistence failure is reported", () => {
+  const host = new FakeHost();
+  const tracker = new OutcomeTracker(host);
+  deliver(tracker, assistant([], "stop", "done"), "call-1", 1);
+  tracker.agentEnd(fakeSession);
+  expect(tracker.feedback("prefer")).toBe("Recorded model preference: prefer.");
+  expect(tracker.feedback("solved")).toBe("Recorded task feedback: solved.");
+  expect(tracker.feedback("failed")).toBe("Recorded task feedback: failed.");
+  expect(tracker.feedback("undo")).toBe("Auto feedback undone.");
+  expect(tracker.feedback("undo")).toBe("Auto feedback undone.");
+  expect(host.signals.filter(signal => signal.kind === "prefer")).toEqual([]);
+  expect(tracker.feedback("undo")).toBe("Nothing to undo.");
+
+  tracker.reopenTask("task-1");
+  deliver(tracker, assistant([], "stop", "next"), "call-2", 2);
+  tracker.agentEnd(fakeSession);
+  expect(tracker.feedback("avoid")).toBe("Recorded model preference: avoid.");
+  host.fail = true;
+  expect(tracker.feedback("solved")).toBe("Could not update local Auto feedback.");
+  expect(host.signals.filter(signal => signal.kind === "solved")).toEqual([]);
 });
 
 function saveOutcomePolicy(agentDir: string) {

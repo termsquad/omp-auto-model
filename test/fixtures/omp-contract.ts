@@ -73,8 +73,9 @@ export function contract(dir: string, scenario = "continuity", allowed = [A, B],
             const check1 = { type: "toolCall", id: "outcome-c1", name: "check", arguments: {} } as const;
             const write2 = { type: "toolCall", id: "outcome-w2", name: "write", arguments: { path: "effect.txt", content: "v2\n" } } as const;
             const check2 = { type: "toolCall", id: "outcome-c2", name: "check", arguments: {} } as const;
-            if (scenario === "outcome-clean") return hit === 1 ? write1 : hit === 2 ? check1 : undefined;
-            return hit === 1 ? write1 : hit === 2 ? check1 : hit === 3 ? write2 : hit === 4 ? check2 : undefined;
+            if (scenario === "outcome-clean") return results.length === 0 ? write1 : results.length === 1 ? check1 : undefined;
+            return results.length === 0 ? write1 : results.length === 1 ? check1 : results.length === 2 ? write2
+              : results.length === 3 ? check2 : undefined;
           })();
           const firstHandoff = handoff && hit === 1;
           // OMP can skip the unfinished-todo reminder while the side shell

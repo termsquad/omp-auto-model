@@ -2,7 +2,7 @@ import { Database } from "bun:sqlite";
 import { existsSync } from "node:fs";
 import { join } from "node:path";
 import type { ExtensionCommandContext } from "@oh-my-pi/pi-coding-agent";
-import { chatCandidate, modelKey } from "../host/catalog";
+import { modelKey, type Candidate } from "../host/catalog";
 import { ObservationStore, OBSERVATION_WARNING } from "../runtime/observations";
 
 type Period = "7d" | "30d" | "90d";
@@ -30,6 +30,7 @@ interface CallRow {
   call_id: string; task_id: string; sequence: number; phase: string; effective_kind: string; floor: number;
   profile: string; pin: number; source: string; base_key: string | null; base_effort: string | null;
   effective_key: string | null; effective_effort: string | null; blocked_reason: string | null;
+  selection_ms: number | null; classification_ms: number | null; quota_ms: number | null; total_ms: number | null;
   observation_complete: number;
 }
 interface AttemptRow {
@@ -52,6 +53,29 @@ function nearest(values: number[], fraction: number): number | null {
   const sorted = [...values].sort((a, b) => a - b);
   return sorted[Math.ceil(fraction * sorted.length) - 1]!;
 }
+function median(values: number[]): number | null {
+  if (!values.length) return null;
+  const sorted = [...values].sort((a, b) => a - b);
+  const middle = Math.floor(sorted.length / 2);
+  return sorted.length % 2 ? sorted[middle]! : (sorted[middle - 1]! + sorted[middle]!) / 2;
+}
+export function statsNameMaps(store: ObservationStore, candidates: readonly Candidate[]): {
+  model: (id: string) => string;
+  provider: (id: string) => string;
+} {
+  const models = new Map<string, string>();
+  const providers = new Map<string, string>();
+  for (const candidate of candidates) {
+    const ids = store.identity(candidate);
+    models.set(ids.model, modelKey(candidate.model));
+    providers.set(ids.provider, candidate.model.provider);
+    providers.set(store.quotaProvider(candidate), candidate.model.provider);
+  }
+  return {
+    model: id => models.get(id) ?? `Former model ${id.slice(0, 8)}`,
+    provider: id => providers.get(id) ?? `Former provider ${id.slice(0, 8)}`,
+  };
+}
 function ms(value: number | null): string { return value === null ? "unknown" : `${value.toFixed(1)} ms`; }
 function pct(value: number | null): string { return value === null ? "unknown" : `${(value * 100).toFixed(1)}%`; }
 function sumKnown(values: (number | null)[]): number | null {
@@ -70,16 +94,28 @@ export function computeStats(directory: string, period: Period, modelName: (id: 
   if (!existsSync(path)) return emptyReport(period, from);
   const db = new Database(path, { readonly: true });
   try {
-    const tasks = db.query<TaskRow, [number, number]>("SELECT * FROM tasks WHERE last_activity_at >= ? OR started_at >= ?").all(from, from);
-    const calls = db.query<CallRow, [number, number]>(`SELECT * FROM calls WHERE task_id IN
-      (SELECT task_id FROM tasks WHERE last_activity_at >= ? OR started_at >= ?)`).all(from, from);
-    const attempts = db.query<AttemptRow, [number, number]>(`SELECT * FROM attempts WHERE call_id IN
-      (SELECT call_id FROM calls WHERE task_id IN (SELECT task_id FROM tasks WHERE last_activity_at >= ? OR started_at >= ?))`)
-      .all(from, from);
-    const signals = db.query<SignalRow, [number, number]>(`SELECT call_id, kind, result, rating, preference, at FROM signals
-      WHERE call_id IN (SELECT call_id FROM calls WHERE task_id IN
-      (SELECT task_id FROM tasks WHERE last_activity_at >= ? OR started_at >= ?))`).all(from, from);
-    const quota = db.query<QuotaRow, [number]>("SELECT * FROM quota WHERE at >= ? ORDER BY at, provider_id, unit").all(from);
+    let tasks: TaskRow[];
+    let calls: CallRow[];
+    let attempts: AttemptRow[];
+    let signals: SignalRow[];
+    let quota: QuotaRow[];
+    db.run("BEGIN");
+    try {
+      tasks = db.query<TaskRow, [number, number]>("SELECT * FROM tasks WHERE last_activity_at >= ? OR started_at >= ?").all(from, from);
+      calls = db.query<CallRow, [number, number]>(`SELECT * FROM calls WHERE task_id IN
+        (SELECT task_id FROM tasks WHERE last_activity_at >= ? OR started_at >= ?)`).all(from, from);
+      attempts = db.query<AttemptRow, [number, number]>(`SELECT * FROM attempts WHERE call_id IN
+        (SELECT call_id FROM calls WHERE task_id IN (SELECT task_id FROM tasks WHERE last_activity_at >= ? OR started_at >= ?))`)
+        .all(from, from);
+      signals = db.query<SignalRow, [number, number]>(`SELECT call_id, kind, result, rating, preference, at FROM signals
+        WHERE call_id IN (SELECT call_id FROM calls WHERE task_id IN
+        (SELECT task_id FROM tasks WHERE last_activity_at >= ? OR started_at >= ?))`).all(from, from);
+      quota = db.query<QuotaRow, [number]>("SELECT * FROM quota WHERE at >= ? ORDER BY at, provider_id, unit").all(from);
+      db.run("COMMIT");
+    } catch (error) {
+      try { db.run("ROLLBACK"); } catch { /* The read transaction is already closed. */ }
+      throw error;
+    }
     if (!tasks.length && !quota.length) return emptyReport(period, from);
     const oldest = Math.min(...[...tasks.map(task => task.started_at), ...quota.map(row => row.at)]);
     const actualFrom = Number.isFinite(oldest) && oldest > from + 60_000 ? oldest : undefined;
@@ -103,8 +139,7 @@ export function computeStats(directory: string, period: Period, modelName: (id: 
       const totals = successful.map(row => row.total_ms).filter((value): value is number => value !== null && value > 0);
       const tps = successful.flatMap(row => row.first_delta_ms !== null && row.total_ms !== null && row.total_ms > row.first_delta_ms &&
         row.output_tokens !== null && row.output_tokens > 1 ? [(row.output_tokens - 1) * 1000 / (row.total_ms - row.first_delta_ms)] : []);
-      tps.sort((a, b) => a - b);
-      const medianTps = tps.length ? tps[Math.floor(tps.length / 2)]! : null;
+      const medianTps = median(tps);
       const tokens = {
         input: sumKnown(successful.map(row => row.input_tokens)), output: sumKnown(successful.map(row => row.output_tokens)),
         cacheRead: sumKnown(successful.map(row => row.cache_read_tokens)), cacheWrite: sumKnown(successful.map(row => row.cache_write_tokens)),
@@ -114,13 +149,16 @@ export function computeStats(directory: string, period: Period, modelName: (id: 
       const cacheDenominator = cacheRows.reduce((total, row) => total + row.input_tokens! + row.cache_read_tokens! + row.cache_write_tokens!, 0);
       const cacheRatio = cacheDenominator > 0
         ? cacheRows.reduce((total, row) => total + row.cache_read_tokens!, 0) / cacheDenominator : null;
-      const deliveries = rows.filter(row => row.transport === "done").length;
+      const deliveries = new Set(rows.filter(row => row.purpose === "main" && row.transport === "done" &&
+        callById.get(row.call_id)?.effective_key !== null).map(row => row.call_id)).size;
+      const auxiliary = rows.filter(row => row.purpose !== "main" && row.transport === "done").length;
       const cancellations = rows.filter(row => row.transport === "abort").length;
-      const errors = rows.filter(row => row.transport !== "done" && row.transport !== "abort").length;
+      const errors = rows.filter(row => row.purpose === "main" && row.transport !== "done" && row.transport !== "abort").length;
       const label = `${modelName(first.model_id)} · ${first.effort ?? "unknown"} · ${providerName(first.provider_id)} · ${call.effective_kind} · ${call.phase}`;
       const detail = [
         label,
         `Sent attempts: ${rows.length} · Deliveries: ${deliveries} · Errors: ${errors} · Cancellations: ${cancellations}`,
+        `Auxiliary judge responses: ${auxiliary}`,
         `First delta p50: ${ms(nearest(firstDeltas, .5))} · p95: ${ms(nearest(firstDeltas, .95))}`,
         `Total duration p50: ${ms(nearest(totals, .5))} · p95: ${ms(nearest(totals, .95))}`,
         `Median tokens/s: ${medianTps === null ? "unknown" : medianTps.toFixed(1)}`,
@@ -138,14 +176,17 @@ export function computeStats(directory: string, period: Period, modelName: (id: 
     }
     const providers: StatsRow[] = [];
     for (const [providerId, rows] of providerRows) {
-      const deliveries = rows.filter(row => row.transport === "done").length;
-      const errors = rows.filter(row => row.transport !== "done" && row.transport !== "abort").length;
+      const deliveries = new Set(rows.filter(row => row.purpose === "main" && row.transport === "done" &&
+        callById.get(row.call_id)?.effective_key !== null).map(row => row.call_id)).size;
+      const auxiliary = rows.filter(row => row.purpose !== "main" && row.transport === "done").length;
+      const errors = rows.filter(row => row.purpose === "main" && row.transport !== "done" && row.transport !== "abort").length;
       const cancellations = rows.filter(row => row.transport === "abort").length;
       const label = providerName(providerId);
       const detail = [
         label,
         "Auto-attributable attempts (separate from provider-wide usage change)",
         `Sent attempts: ${rows.length} · Deliveries: ${deliveries} · Errors: ${errors} · Cancellations: ${cancellations}`,
+        `Auxiliary judge responses: ${auxiliary}`,
       ].join("\n");
       providers.push({ label, detail, volume: rows.length, key: label });
     }
@@ -219,15 +260,33 @@ export function computeStats(directory: string, period: Period, modelName: (id: 
     const solved = labeledTasks.filter(task => task.rating === "solved").length;
     const failed = labeledTasks.filter(task => task.rating === "failed").length;
     const knownUsd = (knownMicro / 1_000_000).toFixed(6);
+    const incompleteCohort = labeledTasks.some(task => task.observation_complete === 0) ||
+      calls.some(call => labeledIds.has(call.task_id) && call.observation_complete === 0);
     const costLine = !labeledTasks.length ? "Cost per solved task: unknown (no labeled tasks)"
-      : unknownCharges > 0 || solved === 0
-        ? `Cost per solved task: unknown · known subtotal $${knownUsd} · ${unknownCharges} unknown charges · ${solved} solved · ${failed} failed · labeled coverage ${labeledTasks.length}/${tasks.length}`
+      : unknownCharges > 0 || solved === 0 || incompleteCohort
+        ? `Cost per solved task: unknown · known subtotal $${knownUsd} · ${unknownCharges} unknown charges${incompleteCohort ? " · incomplete observations" : ""} · ${solved} solved · ${failed} failed · labeled coverage ${labeledTasks.length}/${tasks.length}`
         : `Cost per solved task: $${(knownMicro / 1_000_000 / solved).toFixed(6)} · ${solved} solved · ${failed} failed · labeled coverage ${labeledTasks.length}/${tasks.length} · source: local ledger and observations`;
 
-    const sentCalls = calls.filter(call => attempts.some(attempt => attempt.call_id === call.call_id && attempt.purpose === "main"));
+    const mainAttemptsByCall = new Map<string, AttemptRow[]>();
+    for (const attempt of attempts) {
+      if (attempt.purpose !== "main") continue;
+      const list = mainAttemptsByCall.get(attempt.call_id);
+      if (list) list.push(attempt); else mainAttemptsByCall.set(attempt.call_id, [attempt]);
+    }
+    const sentCalls = calls.filter(call => mainAttemptsByCall.has(call.call_id));
     const blockedCalls = calls.filter(call => call.effective_key === null);
-    const fallbackCalls = sentCalls.filter(call => call.base_key !== null && call.effective_key !== null &&
-      (call.base_key !== call.effective_key || call.base_effort !== call.effective_effort));
+    const fallbackCalls = sentCalls.filter(call => {
+      const ordered = [...mainAttemptsByCall.get(call.call_id)!].sort((a, b) => a.ordinal - b.ordinal);
+      return ordered.some((attempt, index) => index > 0 && ordered[index - 1]!.transport !== "done" &&
+        attempt.model_id !== ordered[index - 1]!.model_id);
+    });
+    const callsByTask = new Map<string, CallRow[]>();
+    for (const call of calls) {
+      const list = callsByTask.get(call.task_id);
+      if (list) list.push(call); else callsByTask.set(call.task_id, [call]);
+    }
+    const possibleTransitions = [...callsByTask.values()].reduce((total, rows) => total + Math.max(0, rows.length - 1), 0);
+    const selectionSamples = calls.map(call => call.selection_ms).filter((value): value is number => value !== null && Number.isFinite(value) && value >= 0);
     const countSignal = (kind: string) => signals.filter(signal => signal.kind === kind).length;
     const routing: StatsRow[] = [
       { label: "Sent inferences", key: "sent", volume: sentCalls.length,
@@ -236,15 +295,19 @@ export function computeStats(directory: string, period: Period, modelName: (id: 
         detail: `Blocked inferences: ${blockedCalls.length}\nSent inferences: ${sentCalls.length}` },
       { label: "Recovery and transitions", key: "recovery", volume: fallbackCalls.length,
         detail: [`Fallback: ${fallbackCalls.length}/${sentCalls.length} inferences sent`,
-          `Retries: ${countSignal("retry")} · Escalations: ${countSignal("escalation")} · Switches: ${countSignal("switch")}`].join("\n") },
+          `Retries: ${countSignal("retry")} · Escalations: ${countSignal("escalation")}/${possibleTransitions} possible adjacent transitions · Switches: ${countSignal("switch")}/${possibleTransitions} possible adjacent transitions`].join("\n") },
+      { label: "Ranking latency", key: "latency", volume: selectionSamples.length,
+        detail: `Ranking latency p50: ${ms(nearest(selectionSamples, .5))} · p95: ${ms(nearest(selectionSamples, .95))}` },
       { label: "Routing accuracy", key: "accuracy", volume: 0,
         detail: "Routing accuracy: unavailable without paired outcomes\nRecoveries and fallbacks are shown separately." },
     ];
 
     const totalAttempts = attempts.length;
-    const deliveries = attempts.filter(attempt => attempt.transport === "done").length;
-    const errors = attempts.filter(attempt => attempt.transport !== "done" && attempt.transport !== "abort").length;
-    const cancellations = attempts.filter(attempt => attempt.transport === "abort").length;
+    const deliveries = calls.filter(call => call.effective_key !== null).length;
+    const mainAttempts = attempts.filter(attempt => attempt.purpose === "main");
+    const errors = mainAttempts.filter(attempt => attempt.transport !== "done" && attempt.transport !== "abort").length;
+    const cancellations = mainAttempts.filter(attempt => attempt.transport === "abort").length;
+    const auxiliaryJudge = attempts.filter(attempt => attempt.purpose !== "main" && attempt.transport === "done").length;
     const costKnown = attempts.filter(attempt => (attempt.state === "settled" && attempt.settled_micro_usd !== null) ||
       attempt.state === "included" || attempt.state === "local").length;
     const overallTasks = summarizeTasks("All tasks", tasks);
@@ -252,7 +315,7 @@ export function computeStats(directory: string, period: Period, modelName: (id: 
     const repairs = signals.filter(signal => signal.kind === "repair").length;
     const overview = [
       `Auto stats · ${period}${actualFrom ? ` · data from ${new Date(actualFrom).toISOString()}` : ""}`,
-      `Attempts: ${totalAttempts} · Deliveries: ${deliveries} · Errors: ${errors} · Cancellations: ${cancellations}`,
+      `Attempts: ${totalAttempts} · Deliveries: ${deliveries} · Errors: ${errors} · Cancellations: ${cancellations} · Auxiliary judge: ${auxiliaryJudge}`,
       `Cost coverage: ${costKnown}/${totalAttempts} attempts with known cost`,
       `Inferences: ${sentCalls.length} sent · ${blockedCalls.length} blocked · Fallback: ${fallbackCalls.length}/${sentCalls.length} inferences sent`,
       `Tasks: ${tasks.length} · Checks: ${checks} · Rework: ${repairs} · Label coverage: ${overallTasks.detail.split("\n")[3]!.split("Label coverage: ")[1]}`,
@@ -288,10 +351,15 @@ async function browse(ctx: ExtensionCommandContext, title: string, rows: StatsRo
   }
 }
 
-export async function showStats(ctx: ExtensionCommandContext, directory: string, operation?: string): Promise<void> {
+export async function showStats(ctx: ExtensionCommandContext, directory: string, operation?: string,
+  candidates: readonly Candidate[] = []): Promise<void> {
   const period: Period = operation === "7d" || operation === "90d" ? operation : "30d";
   if (operation !== undefined && operation !== "7d" && operation !== "30d" && operation !== "90d") {
     ctx.ui.notify("Use /omp-auto stats [7d|30d|90d].", "warning");
+    return;
+  }
+  if (ctx.sessionManager.getSessionFile() === undefined) {
+    ctx.ui.notify("No Auto history for this period.", "info");
     return;
   }
   const path = join(directory, "history.sqlite");
@@ -300,18 +368,8 @@ export async function showStats(ctx: ExtensionCommandContext, directory: string,
   try {
     store = new ObservationStore(directory);
     if (store.unavailable) throw new Error("Local history is unavailable.");
-    const models = new Map<string, string>();
-    const providers = new Map<string, string>();
-    for (const model of ctx.modelRegistry.getAvailable()) {
-      const candidate = chatCandidate(model);
-      if (!candidate) continue;
-      const ids = store.identity(candidate);
-      models.set(ids.model, modelKey(model));
-      providers.set(ids.provider, model.provider);
-    }
-    const report = computeStats(directory, period,
-      id => models.get(id) ?? `Former model ${id.slice(0, 8)}`,
-      id => providers.get(id) ?? `Former provider ${id.slice(0, 8)}`);
+    const names = statsNameMaps(store, candidates);
+    const report = computeStats(directory, period, names.model, names.provider);
     if (report.overview[0] === "No Auto history for this period.") {
       ctx.ui.notify("No Auto history for this period.", "info");
       return;

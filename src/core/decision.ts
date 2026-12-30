@@ -123,6 +123,7 @@ export function deriveCall(context: Context, previous?: TaskState, originals?: r
   let newTarget = false;
   let taskBoundary = false;
   let truncated = false;
+  let newerUser = false;
   for (let index = context.messages.length - 1; index >= 0; index--) {
     const message = context.messages[index]!;
     if (message.role === "user") {
@@ -143,6 +144,7 @@ export function deriveCall(context: Context, previous?: TaskState, originals?: r
       const prompt = text.trim();
       if (continuation.test(prompt)) {
         inherited = true;
+        newerUser = true;
         continue;
       }
       // A new target inherits the nearest substantive instruction, not the
@@ -150,9 +152,12 @@ export function deriveCall(context: Context, previous?: TaskState, originals?: r
       if (sameWork.test(prompt) && !changeOfPlan.test(prompt) && !critical.test(prompt) &&
           !architecture.test(prompt) && !debug.test(prompt) && !feature.test(prompt) && !testsOnly.test(prompt) &&
           !routine.test(prompt) && !wording.test(prompt) && !additionalWork.test(prompt)) {
-        inherited = newTarget = true;
+        inherited = true;
+        if (!newerUser) newTarget = true;
+        newerUser = true;
         continue;
       }
+      newerUser = true;
       if (!task || task.timestamp !== message.timestamp || (newTarget && task.expectedOutput === Infinity)) {
         task = taskFrom(text, message.timestamp);
         task.expectedOutput = predictOutput(text);

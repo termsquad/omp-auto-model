@@ -145,8 +145,11 @@ export class InferenceRouter {
       if (event.type === "model_changed" && !isAuto(session.model)) this.resetIntent();
       else if (event.type === "turn_end") this.#outcomes.turnEnd(session, event);
       else if (event.type === "agent_end") {
-        this.#outcomes.agentEnd(session);
-        this.#closeObservationTask(session);
+        const lastAssistant = [...(event.messages ?? [])].reverse().find(message => message.role === "assistant");
+        const interrupted = lastAssistant?.role === "assistant" &&
+          (lastAssistant.stopReason === "aborted" || lastAssistant.stopReason === "error");
+        this.#outcomes.agentEnd(session, interrupted);
+        this.#closeObservationTask(session, interrupted);
       }
     });
     session.addDisposer(() => {
@@ -181,6 +184,10 @@ export class InferenceRouter {
     this.invalidateContext();
     this.#outcomes.compact();
   }
+  learningChanged(): void {
+    this.#observationTask = undefined;
+    this.#outcomes.reset();
+  }
   feedback(action: FeedbackAction): string {
     const session = this.#session;
     if (!session || session.sessionManager.getSessionFile() === undefined) return "No current Auto task to rate.";
@@ -214,11 +221,11 @@ export class InferenceRouter {
     if (!active || active.sessionId !== session.sessionId) return;
     return { taskId: active.taskId, generation: active.generation };
   }
-  #emitOutcomeSignals(signals: readonly ObservationSignal[]): void {
-    if (!signals.length) return;
+  #emitOutcomeSignals(signals: readonly ObservationSignal[]): boolean {
+    if (!signals.length) return true;
     const active = this.#observationTask;
     const store = this.#observations;
-    if (!active || !store || store.unavailable) return;
+    if (!active || !store || store.unavailable) return false;
     const now = Date.now();
     active.lastActivityAt = Math.max(active.lastActivityAt, now);
     try {
@@ -231,27 +238,44 @@ export class InferenceRouter {
           this.#observationTask = undefined;
         }
       }
-    } catch { this.#warnHistory(); }
+      return ok;
+    } catch { this.#warnHistory(); return false; }
   }
-  #deleteOutcomeSignals(entries: readonly { callId: string; kind: ObservationSignal["kind"] }[]): void {
-    if (!entries.length || !this.#observations || this.#observations.unavailable) return;
-    try { this.#observations.deleteSignals(entries); } catch { /* Observation is optional. */ }
-  }
-  #deleteOutcomeTaskSignals(taskId: string, kinds: readonly ObservationSignal["kind"][]): void {
-    if (!kinds.length || !this.#observations || this.#observations.unavailable) return;
-    try { this.#observations.deleteTaskSignals(taskId, kinds); } catch { /* Observation is optional. */ }
-  }
-  #setOutcomeTaskRating(rating: "solved" | "failed" | "unknown"): void {
+  #deleteOutcomeSignals(entries: readonly { callId: string; kind: ObservationSignal["kind"] }[]): boolean {
+    if (!entries.length) return true;
     const active = this.#observationTask;
-    if (!active) return;
-    active.rating = rating;
     const store = this.#observations;
-    if (!store || store.unavailable) return;
+    if (!active || !store || store.unavailable) return false;
+    try {
+      const ok = store.deleteSignals(entries, active.generation);
+      if (!ok && store.failed) this.#warnHistory();
+      return ok;
+    } catch { this.#warnHistory(); return false; }
+  }
+  #deleteOutcomeTaskSignals(taskId: string, kinds: readonly ObservationSignal["kind"][]): boolean {
+    if (!kinds.length) return true;
+    const active = this.#observationTask;
+    const store = this.#observations;
+    if (!active || !store || store.unavailable) return false;
+    try {
+      const ok = store.deleteTaskSignals(taskId, kinds, active.generation);
+      if (!ok && store.failed) this.#warnHistory();
+      return ok;
+    } catch { this.#warnHistory(); return false; }
+  }
+  #setOutcomeTaskRating(rating: "solved" | "failed" | "unknown"): boolean {
+    const active = this.#observationTask;
+    if (!active) return false;
+    const store = this.#observations;
+    if (!store || store.unavailable) return false;
+    const previous = active.rating;
+    active.rating = rating;
     const now = Date.now();
     active.lastActivityAt = Math.max(active.lastActivityAt, now);
     try {
       const ok = store.append({ task: this.#taskRow(active, now) }, active.generation);
       if (!ok) {
+        active.rating = previous;
         if (store.failed) {
           active.observationComplete = false;
           this.#warnHistory();
@@ -259,7 +283,8 @@ export class InferenceRouter {
           this.#observationTask = undefined;
         }
       }
-    } catch { this.#warnHistory(); }
+      return ok;
+    } catch { active.rating = previous; this.#warnHistory(); return false; }
   }
   #latestUserEntry(session: AgentSession): string | null {
     const branch = session.sessionManager.getBranch();
@@ -314,9 +339,11 @@ export class InferenceRouter {
     now: number, inputEntry: string | null, restored: boolean, midTask: boolean): void {
     const current = this.#observationTask;
     const sameEntry = current?.inputEntry == null || inputEntry == null || current.inputEntry === inputEntry;
+    const retargetSame = !need.retargeted || (current?.inputEntry != null && current.inputEntry === inputEntry);
     const same = current && current.sessionId === session.sessionId && current.intent === intent &&
-      current.generation === observation.generation && !need.retargeted &&
-      (need.inherited || (current.taskTimestamp === need.task.timestamp && sameEntry));
+      current.generation === observation.generation &&
+      ((need.inherited && !need.retargeted) ||
+        (current.taskTimestamp === need.task.timestamp && sameEntry && retargetSame));
     let active: ActiveObservationTask;
     if (same) {
       active = current;
@@ -391,6 +418,9 @@ export class InferenceRouter {
         return;
       }
       const active = observation.activeTask;
+      if (active && (observation.blockedReason === "cancel" || observation.blockedReason === "partial")) {
+        active.status = "interrupted";
+      }
       const taskSnapshot = observation.task!;
       const task: ObservationTask = {
         taskId: taskSnapshot.taskId, startedAt: taskSnapshot.startedAt,
@@ -437,12 +467,12 @@ export class InferenceRouter {
       }
     } catch { this.#warnHistory(); }
   }
-  #closeObservationTask(session: AgentSession): void {
+  #closeObservationTask(session: AgentSession, interrupted = false): void {
     const active = this.#observationTask;
     if (!active || active.sessionId !== session.sessionId) return;
     const store = this.#observations;
     if (!store || store.unavailable) return;
-    active.status = "ended";
+    active.status = interrupted || active.status === "interrupted" ? "interrupted" : "ended";
     active.lastActivityAt = Math.max(active.lastActivityAt, Date.now());
     try {
       const ok = store.append({ task: this.#taskRow(active) }, active.generation);
@@ -494,21 +524,23 @@ export class InferenceRouter {
       const stillAllowed = () => this.#session === session && !this.#busy && session.settings.revision === revision &&
         this.store.read().revision === snapshot.revision;
       const candidates = permittedCandidates(await allowedModels(session.modelRegistry, session.settings), snapshot.policy);
+      const historyStore = isAuto(session.model) ? this.#historyStore(session) : undefined;
+      const generation = historyStore?.state().generation;
       const snapshots: { candidate: Candidate; windows: readonly QuotaWindow[] }[] = [];
       const refreshed = await this.#quota.update(session, candidates, { refresh: true, stillAllowed,
-        onSnapshot: isAuto(session.model) ? (candidate, windows) => { snapshots.push({ candidate, windows }); } : undefined });
-      this.#appendQuotaSnapshots(session, snapshots);
+        onSnapshot: historyStore && generation !== undefined ? (candidate, windows) => { snapshots.push({ candidate, windows }); } : undefined });
+      this.#appendQuotaSnapshots(session, snapshots, historyStore, generation);
       const heading = refreshed.updated ? "Quota refreshed." : refreshed.supported ? "No new quota reports. Showing cached quota." :
         "No approved endpoint reports quota in this session.";
       return `${heading}\n${this.describeUsage(this.store.read().policy)}`;
     } finally { this.#refreshing = false; }
   }
-  #appendQuotaSnapshots(session: AgentSession, snapshots: readonly { candidate: Candidate; windows: readonly QuotaWindow[] }[]): void {
-    if (!snapshots.length) return;
-    const store = this.#historyStore(session);
-    if (!store) return;
-    const generation = store.state().generation;
+  #appendQuotaSnapshots(session: AgentSession, snapshots: readonly { candidate: Candidate; windows: readonly QuotaWindow[] }[],
+    store = this.#historyStore(session), generation = store?.state().generation): void {
+    if (!snapshots.length || !store || generation === undefined) return;
     try {
+      const state = store.state();
+      if (state.mode === "off" || state.generation !== generation) return;
       const rows = snapshots.flatMap(({ candidate, windows }) => store.quotaRows(candidate, windows));
       if (!rows.length) return;
       const ok = store.append({ quota: rows }, generation);
@@ -615,13 +647,15 @@ export class InferenceRouter {
     intent.restored = false;
     if (observation) {
       const inputEntry = this.#latestUserEntry(session);
-      const midTask = context.messages.some(message => message.role === "toolResult" || message.role === "assistant");
+      const taskIndex = context.messages.findLastIndex(message =>
+        message.role === "user" && message.timestamp === local.task.timestamp);
+      const midTask = taskIndex >= 0 && context.messages.slice(taskIndex + 1).some(message =>
+        message.role === "toolResult" || message.role === "assistant");
       this.#attachObservation(observation, session, intent, local, Date.now(), inputEntry, restoredIntent, midTask);
       observation.phase = local.stage;
       observation.effectiveKind = local.kind;
       observation.floor = local.floor;
       observation.profile = policy.profile;
-      observation.pin = intent.pin !== undefined && intent.pin !== "auto";
       observation.outputEstimate = Number.isFinite(local.task.expectedOutput) ? local.task.expectedOutput : undefined;
       observation.source = "local";
     }
@@ -673,6 +707,7 @@ export class InferenceRouter {
       if (next === "auto" || (typeof next === "string" && isEffort(next))) intent.pin = next;
       intent.levelEntry = lastLevel.id;
     }
+    if (observation) observation.pin = intent.pin !== undefined && intent.pin !== "auto";
     if (!sameTurn() || !this.#owns(session, options)) {
       if (observation) observation.blockedReason = "cancel";
       return stop("Auto request was cancelled or the branch changed.");
@@ -736,6 +771,8 @@ export class InferenceRouter {
       credentialRetry = undefined;
       if (tried.kind === "skipped") {
         blockedReason ??= tried.reason;
+        lastFailureReason ??= tried.reason === quotaBlock ? "quota"
+          : tried.reason?.startsWith("Auto budget") ? "budget" : "authorization";
         if (observation) {
           observation.blockedReason ??= tried.reason === quotaBlock ? "quota"
             : tried.reason?.startsWith("Auto budget") ? "budget" : "authorization";
@@ -798,7 +835,7 @@ export class InferenceRouter {
         if (mainAttempts > 1 || (base && (base.key !== next.key || base.effort !== next.effort))) {
           const failure = main.find(attempt => attempt.transport !== "done");
           this.#decision += `\nRecovery: first classified ${base ? `${base.key} (${base.effort})` : "unknown"} → delivered ${next.key} (${next.effort})` +
-            ` · ${mainAttempts || main.length} main attempts · reason ${failure?.cause ?? lastFailureReason ?? "provider"}`;
+            ` · ${mainAttempts} main attempts · reason ${failure?.cause ?? lastFailureReason ?? "authorization"}`;
         }
         this.#status?.(`AUTO · ${title}`);
         if (observation && observation.taskId && observation.sequence) {
@@ -859,7 +896,13 @@ export class InferenceRouter {
     const reason = blockedReason ?? (contextOnly
       ? "No model fits this context. Run /compact or enable a larger model."
       : "No authorized route remains. Open /auto models or select a physical model.");
-    if (observation) observation.blockedReason ??= contextOnly ? "context" : "authorization";
+    if (observation) {
+      const cause: BlockingReason = contextOnly ? "context"
+        : blockedReason === quotaBlock || lastFailureReason === "quota" ? "quota"
+          : blockedReason?.startsWith("Auto budget") || lastFailureReason === "budget" ? "budget"
+            : lastFailureReason ? "provider" : "authorization";
+      observation.blockedReason ??= cause;
+    }
     stop(`${reason}\n${explainRank(policy, needs, [], rejected, rankingMs)}`, last);
     } finally {
       if (observation) {
@@ -1164,7 +1207,8 @@ export class InferenceRouter {
           const outputTokens = token(terminal?.usage.output);
           const cacheReadTokens = token(terminal?.usage.cacheRead);
           const cacheWriteTokens = token(terminal?.usage.cacheWrite);
-          const expectedMicroUsd = rate ? Math.ceil(rateBound(rate, maxTokens) * 1_000_000) : lease ? 0 : undefined;
+          const expectedMicroUsd = rate && Number.isFinite(route.expectedUsd)
+            ? Math.ceil(route.expectedUsd * 1_000_000) : lease ? 0 : undefined;
           const billingClass: BillingClass = admitted.coverage.local || provider.billing === "local" ? "local"
             : provider.billing === "subscription" || provider.billing === "metered" ? provider.billing : "unknown";
           const ids = observation.store.identity(route);

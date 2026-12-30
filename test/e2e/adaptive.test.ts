@@ -24,6 +24,7 @@ for (const scenario of ["handoff-prearmed", "handoff-new", "handoff-transform", 
     expect(persistedPreferencesChanged).toBe(false);
     expect(trace.filter(e => ["fixture-error", "stopped", "external-handoff", "intercepted"].includes(e.event))).toEqual([]);
     expect(trace.filter(e => e.event === "send").map(e => e.provider)).toEqual([A, A, A, A]);
+    expect(trace.findLast(e => e.event === "send")?.results).toEqual(["call_contract_todo", "call_contract_7", "call_contract_done"]);
     expect(trace.filter(e => e.event === "write-effect")).toEqual([{ event: "write-effect", id: "call_contract_7" }]);
     expect(marker).toBe("written once\n");
     expect(trace.filter(e => e.event === "turn").at(-1)).toMatchObject({ selected: `${ALIAS}/auto`, stop: "stop" });
@@ -63,7 +64,7 @@ for (const [scenario, outsideAlias] of [
     if (!outsideAlias) {
       const sends = trace.filter(e => e.event === "send");
       expect(sends.map(e => e.provider)).toEqual([A, A, A, A]);
-      expect(sends.at(-1)?.results).toEqual(["call_contract_todo", "call_contract_7"]);
+      expect(sends.at(-1)?.results).toEqual(["call_contract_todo", "call_contract_7", "call_contract_done"]);
       expect(trace.filter(e => e.event === "turn").at(-1)).toMatchObject({ selected: `${ALIAS}/auto`, stop: "stop" });
     }
     expect(side).toMatchObject({ cancelled: false, output: expect.stringContaining("side finished") });

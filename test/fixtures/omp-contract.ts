@@ -66,12 +66,17 @@ export function contract(dir: string, scenario = "continuity", allowed = [A, B],
           }
           const hit = provider === A ? ++requestsA : 0;
           const firstHandoff = handoff && hit === 1;
-          const tool = { type: "toolCall", id: firstHandoff ? "call_contract_todo" : repeated ? `check-${results.length}` : CALL_ID,
+          // OMP can skip the unfinished-todo reminder while the side shell
+          // is running. Drive the post-write turn with an explicit completion.
+          const finishHandoff = fixtureAlias && handoff && results.at(-1)?.toolCallId === CALL_ID;
+          const tool = { type: "toolCall", id: firstHandoff ? "call_contract_todo" : finishHandoff ? "call_contract_done"
+            : repeated ? `check-${results.length}` : CALL_ID,
             ...(scenario === "handoff-routed" ? { thoughtSignature: "opaque", rawBlock: "fixture-wire", customWireName: "fixture-custom" } : {}),
-            name: firstHandoff ? "todo" : handoff ? "write" : scenario === "herdr" ? "ask"
+            name: firstHandoff || finishHandoff ? "todo" : handoff ? "write" : scenario === "herdr" ? "ask"
               : scenario === "mcp-quota" ? context.tools?.find(tool => tool.name.endsWith("_increment"))?.name ?? "missing_fixture_mcp"
               : effectTool,
             arguments: firstHandoff ? { op: "init", items: ["Write the fixture marker"] }
+              : finishHandoff ? { op: "done", task: "Write the fixture marker" }
               : handoff ? { path: "effect.txt", content: "written once\n" }
               : scenario === "herdr" ? { html: '<form><p>Continue the contract?</p><label><input type="checkbox" name="confirm" checked> Continue</label></form>' } : {} } as const;
           const empty = message(model, { content: [] });
@@ -110,7 +115,7 @@ export function contract(dir: string, scenario = "continuity", allowed = [A, B],
               stream.push({ type: "done", reason: "length", message: message(model, { stopReason: "length",
                 content: [{ type: "text", text: "partial file" }] }) });
             } else if ((repeated && results.length < (scenario === "persistent-check" ? 3 : 2)) ||
-                       (handoff && provider === A && hit <= 2) ||
+                       (handoff && provider === A && hit <= 2) || finishHandoff ||
                        (provider === A && hit === 1 && withTool && results.length === 0)) {
               const partial = message(model, { content: [tool] });
               stream.push({ type: "toolcall_start", contentIndex: 0, partial });

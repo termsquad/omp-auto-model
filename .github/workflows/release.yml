@@ -1,0 +1,109 @@
+name: Publish to npm
+
+on:
+  release:
+    types: [published]
+  pull_request:
+    paths:
+      - '.github/workflows/release.yml'
+      - 'package.json'
+      - 'bun.lock'
+      - 'src/**'
+      - 'test/**'
+
+permissions:
+  contents: read
+
+concurrency:
+  group: npm-release-${{ github.ref }}
+  cancel-in-progress: false
+
+jobs:
+  verify:
+    name: Test and pack
+    runs-on: ubuntu-latest
+    timeout-minutes: 30
+    outputs:
+      dist-tag: ${{ steps.release.outputs.dist-tag }}
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          fetch-depth: 0
+          persist-credentials: false
+      - uses: actions/setup-node@v6
+        with:
+          node-version: '24'
+          package-manager-cache: false
+      - uses: oven-sh/setup-bun@v2
+        with:
+          bun-version: '1.5.0'
+      - name: Validate release identity and source
+        id: release
+        env:
+          EVENT: ${{ github.event_name }}
+          RELEASE_TAG: ${{ github.event.release.tag_name }}
+          PRERELEASE: ${{ github.event.release.prerelease }}
+        shell: bash
+        run: |
+          node --input-type=module <<'JS'
+          import fs from 'node:fs';
+          const pkg = JSON.parse(fs.readFileSync('package.json', 'utf8'));
+          if (pkg.name !== 'omp-auto-model') throw new Error('Unexpected npm package name');
+          const version = pkg.version;
+          if (!/^(0|[1-9]\d*)\.(0|[1-9]\d*)\.(0|[1-9]\d*)(?:-[0-9A-Za-z.-]+)?$/.test(version)) {
+            throw new Error('Expected a SemVer version');
+          }
+          const pre = version.includes('-');
+          if (process.env.EVENT === 'release') {
+            if (![version, 'v' + version].includes(process.env.RELEASE_TAG)) throw new Error('GitHub release tag must match package.json version');
+            if (process.env.PRERELEASE === 'true' && !pre) throw new Error('A GitHub prerelease must have a prerelease version');
+          }
+          fs.appendFileSync(process.env.GITHUB_OUTPUT, 'dist-tag=' + (pre ? 'beta' : 'latest') + '\n');
+          JS
+          if [[ "$EVENT" == release ]]; then
+            git merge-base --is-ancestor HEAD refs/remotes/origin/main
+          fi
+      - run: bun install --frozen-lockfile
+      - run: bun run test
+      - name: Pack verified source
+        run: |
+          mkdir -p "$RUNNER_TEMP/omp-dist"
+          npm pack --ignore-scripts --pack-destination "$RUNNER_TEMP/omp-dist"
+      - uses: actions/upload-artifact@v4
+        with:
+          name: verified-npm-package
+          path: ${{ runner.temp }}/omp-dist/*.tgz
+          if-no-files-found: error
+          retention-days: 7
+
+  publish:
+    name: Publish verified package
+    if: github.event_name == 'release'
+    needs: verify
+    runs-on: ubuntu-latest
+    timeout-minutes: 10
+    environment: npm
+    permissions:
+      contents: read
+      id-token: write
+    steps:
+      - uses: actions/setup-node@v6
+        with:
+          node-version: '24'
+          registry-url: 'https://registry.npmjs.org'
+          package-manager-cache: false
+      - uses: actions/download-artifact@v4
+        with:
+          name: verified-npm-package
+          path: dist
+      - name: Publish with npm Trusted Publishing
+        env:
+          DIST_TAG: ${{ needs.verify.outputs.dist-tag }}
+        shell: bash
+        run: |
+          set -euo pipefail
+          [[ "$DIST_TAG" == beta || "$DIST_TAG" == latest ]]
+          shopt -s nullglob
+          files=(dist/*.tgz)
+          [[ ${#files[@]} == 1 ]]
+          npm publish "${files[0]}" --access public --tag "$DIST_TAG" --ignore-scripts

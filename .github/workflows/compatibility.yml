@@ -1,0 +1,51 @@
+name: OMP compatibility
+
+on:
+  push:
+  pull_request:
+  schedule:
+    - cron: "31 5 * * 1"
+  workflow_dispatch:
+    inputs:
+      omp-version:
+        description: Optional OMP release to verify in addition to the pin
+        type: string
+        required: false
+
+permissions:
+  contents: read
+
+jobs:
+  contract:
+    runs-on: ubuntu-latest
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          - label: pinned
+          - label: candidate
+            version: ${{ inputs.omp-version }}
+    name: ${{ matrix.label }} ${{ matrix.version }}
+    steps:
+      - uses: actions/checkout@v4
+        if: matrix.label == 'pinned' || matrix.version != '' || github.event_name == 'schedule'
+      - uses: oven-sh/setup-bun@v2
+        if: matrix.label == 'pinned' || matrix.version != '' || github.event_name == 'schedule'
+        with:
+          bun-version: 1.5.0
+      - run: bun install --frozen-lockfile
+        if: matrix.label == 'pinned'
+      - name: Install candidate SDK and CLI in this checkout only
+        if: matrix.label == 'candidate' && (matrix.version != '' || github.event_name == 'schedule')
+        env:
+          OMP_VERSION: ${{ matrix.version }}
+        shell: bash
+        run: |
+          if [[ -z "$OMP_VERSION" ]]; then
+            OMP_VERSION=$(npm view @oh-my-pi/pi-coding-agent versions --json | jq -r '.[] | select(test("^19\\.[0-9]+\\.[0-9]+$"))' | sort -V | tail -1)
+          fi
+          [[ "$OMP_VERSION" =~ ^19\.[0-9]+\.[0-9]+$ ]]
+          bun add --exact "@oh-my-pi/pi-coding-agent@$OMP_VERSION" "@oh-my-pi/pi-agent-core@$OMP_VERSION" \
+            "@oh-my-pi/pi-ai@$OMP_VERSION" "@oh-my-pi/pi-catalog@$OMP_VERSION" "@oh-my-pi/pi-utils@$OMP_VERSION"
+      - run: bun run test
+        if: matrix.label == 'pinned' || matrix.version != '' || github.event_name == 'schedule'

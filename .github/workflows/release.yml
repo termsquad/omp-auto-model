@@ -82,7 +82,6 @@ jobs:
     needs: verify
     runs-on: ubuntu-latest
     timeout-minutes: 10
-    environment: npm
     permissions:
       contents: read
       id-token: write

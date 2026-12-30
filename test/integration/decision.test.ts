@@ -324,7 +324,7 @@ test("output room overrides stickiness only up to the requested length and avail
   });
 });
 
-test("signed tool history cannot be moved to another route, even when it would win on speed", async () => {
+test("only unreconciled signed tools bind the route; completed batches from multiple models are portable", async () => {
   await sdk("plain", {
     async afterPrompt(session) {
       const first = session.modelRegistry.find(A, "shared")!;
@@ -348,17 +348,29 @@ test("signed tool history cannot be moved to another route, even when it would w
         policy, context, need: deriveCall(context), candidates: [chatCandidate(first)!, chatCandidate(other)!],
         tokenizer: model => new Tokenizer(model), quota: c => ({ mode: "unknown", admitted: c.key !== blocked, score: .15 }),
       });
-      expect(decide().map(route => route.key)).toEqual([`${A}/shared`]);
       const assistant = context.messages[1]!;
-      if (assistant.role === "assistant" && assistant.content[0]?.type === "toolCall") delete assistant.content[0].thoughtSignature;
+      if (assistant.role !== "assistant") throw new Error("Missing tool batch");
       expect(decide()[0]?.key).toBe(`${B}/shared`);
+      expect(decide(`${A}/shared`).map(route => route.key)).toEqual([`${B}/shared`]);
+      assistant.content.push({ type: "toolCall", name: "check", id: "fixture-4", arguments: {}, rawBlock: "original" });
+      expect(decide().map(route => route.key)).toEqual([`${A}/shared`]);
+      expect(decide(`${A}/shared`)).toEqual([]);
+      context.messages.push(result("check", 4, true));
+      expect(decide()[0]?.key).toBe(`${B}/shared`);
+      context.messages.push({ ...assistant, provider: B, api: other.api, model: other.id, content: [
+        { type: "toolCall", name: "edit", id: "fixture-5", arguments: { path: "test" }, customWireName: "apply_patch" },
+      ] }, result("edit", 5));
+      expect(decide().map(route => route.key).sort()).toEqual([`${A}/shared`, `${B}/shared`]);
+      context.messages.splice(2);
+      assistant.content = [{ type: "toolCall", name: "read", id: "fixture-3", arguments: {} }];
       policy.models[`${A}/shared`] = { tier: 2, enabled: true, speed: 1 };
       context.messages[2] = result("read", 3, true);
       expect(decide()[0]?.key).toBe(`${A}/shared`);
       context.messages[2] = result("check", 3, true);
       expect(decide()[0]?.key).toBe(`${B}/shared`);
       expect(decide(`${B}/shared`).map(route => route.key)).toEqual([`${A}/shared`]);
-      if (assistant.role === "assistant" && assistant.content[0]?.type === "toolCall") assistant.content[0].thoughtSignature = "bound";
+      assistant.content = [{ type: "toolCall", name: "read", id: "fixture-3", arguments: {}, thoughtSignature: "bound" }];
+      // ID alone cannot pair a read with the result of a different tool.
       expect(decide().map(route => route.key)).toEqual([`${A}/shared`]);
     },
   });

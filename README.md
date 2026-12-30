@@ -46,7 +46,9 @@ Auto considers only models allowed by **both** OMP and your saved selection. It 
 
 Classification starts locally. To add Jev, sign in to OMP Pass, confirm a capped Stencil plan, select Jev as OMP’s `@judge`, then run `/auto judge`. Chat approval alone does not enable Jev. Use `/auto judge off` to return to local classification.
 
-Jev receives structured labels, not conversation history or tool results. Optional keywords come from a fixed English and Spanish vocabulary. Judge calls count against the provider budget.
+Auto sends Jev structured labels, not conversation history or tool results. Optional keywords come from a fixed English and Spanish vocabulary. These calls count against the provider budget.
+
+With OMP’s **Thinking Level** set to **auto**, OMP handles the initial classification under its own settings. Auto reuses a confident result from the approved Jev model instead of asking again. If it can’t verify the result, it uses local classification.
 
 Auto evaluates difficulty, reasoning and task type separately. Below 65% confidence, it decides that part locally. For example, `code 2 → code 3 · Local: reasoning` means Jev raised the minimum capability while Auto chose the reasoning level locally. A partial judgment cannot dismiss a local risk.
 
@@ -57,7 +59,7 @@ Auto evaluates difficulty, reasoning and task type separately. Below 65% confide
 
 Only choose **Subscription with confirmed hard cap** if your plan prevents extra charges. Use OMP sign-in, not an API key, for Codex, Claude, Stencil Pass and fixed Fireworks Nexus Standard models. Confirm each Claude model individually. A listed price is not proof of coverage. Nexus Auto and premium lanes are excluded.
 
-Unknown quota is not unlimited. Choose **Require verifiable remaining quota** to block a provider when its remaining balance cannot be verified. A dollar budget does not measure subscription credits.
+With multiple sign-ins, Auto prefers an authorized account with more quota headroom before sending. An explicit OMP account pin takes priority. **Require verifiable remaining quota** blocks unknown, stale or exhausted balances even with a 0% reserve. A dollar budget does not measure subscription credits.
 
 Pay per use is off by default. It requires a UTC monthly budget and individual rate approval for a supported OpenAI Responses snapshot (`gpt-4o-2024-05-13`, `2024-08-06` or `2024-11-20`), not Codex. Only standard text and local function tools qualify. Confirm rates only if they are guaranteed ceilings. Auto reserves the full input window and output allowance before sending. Missing usage keeps that reservation until the period ends. This local limit cannot cap spending in other clients.
 

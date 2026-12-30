@@ -4,8 +4,8 @@ import { ProviderHttpError } from "@oh-my-pi/pi-ai/error/classes";
 import { isAccountScopedCapText, isBillingCapUsageLimit, parseRateLimitReason } from "@oh-my-pi/pi-ai/error/rate-limit";
 import { extractProviderRetryHint, getRetryAfterMsFromHeaders, getShouldRetryFromHeaders } from "@oh-my-pi/pi-ai/utils/retry-after";
 import { AssistantMessageEventStream } from "@oh-my-pi/pi-ai/utils/event-stream";
-import { normalizeMessagesForProvider } from "@oh-my-pi/pi-agent-core/agent-loop";
 import { Tokenizer } from "@oh-my-pi/pi-agent-core/tokenizer";
+import { createApiKeyResolver } from "@oh-my-pi/pi-coding-agent/config/api-key-resolver";
 import { cfgOffline } from "@oh-my-pi/pi-coding-agent/config/auxiliary-model-policy";
 import type { AgentSession } from "@oh-my-pi/pi-coding-agent/session/agent-session";
 import { cfgRetry } from "@oh-my-pi/pi-coding-agent/session/settings";
@@ -335,7 +335,7 @@ export class InferenceRouter {
         this.#physical = `${next.key} (${next.effort})`;
         const title = `${next.key} · ${next.effort} · ${needs.stage}`;
         const classification = advice
-          ? `${advice.source === "cached" ? "Cached judge" : "Judge"}: ${advice.judge} · ${local.kind} ${local.floor} → ${needs.kind} ${needs.floor}${advice.local.length ? ` · Local: ${advice.local.join(", ")}` : ""}`
+          ? `${advice.source === "cached" ? "Cached judge" : advice.source === "omp" ? "OMP auto thinking" : "Judge"}: ${advice.judge} · ${local.kind} ${local.floor} → ${needs.kind} ${needs.floor}${advice.local.length ? ` · Local: ${advice.local.join(", ")}` : ""}`
           : `Local classification: ${local.kind} ${local.floor}${assessment ? ` · Low confidence from ${assessment.judge}` : ""}`;
         const risk = local.task.risks ? `\nRisk: ${local.task.risks.join(", ")} · ${advice?.riskAssessed ? "assessed by judge" : "local signal"}` : "";
         const contextNote = local.inherited ? " · Continued task" : "";
@@ -405,12 +405,27 @@ export class InferenceRouter {
     if (rate?.fingerprint !== route.coverage.rate?.fingerprint || (rate && (provider.billing !== "metered" && !provider.allowOverage))) {
       return { kind: "skipped" };
     }
-    const resolver = registry.resolver(model, sessionId);
+    // Keep OMP's credential cascade, overrides and same-account 401 recovery.
+    // accountIds is a preference, not an authorization boundary: verify the
+    // actual row below, and never write an automatic choice as a user's pin.
+    const preferred = retry ? undefined : route.quota.credentialId;
+    const target = preferred === undefined ? undefined : auth.credentials.list(model.provider).find(item => item.id === preferred);
+    const accountId = target?.credential.type === "oauth" ? target.credential.accountId : undefined;
+    if (preferred !== undefined && (!accountId || target?.disabledCause || !auth.sessions.permits(model.provider, sessionId, preferred))) {
+      return { kind: "skipped" };
+    }
+    const resolver = accountId ? createApiKeyResolver({
+      authStorage: auth,
+      getApiKeyWithCredentialForProvider: (name, id, request) => auth.keys.getWithCredential(name, id, {
+        ...request, accountIds: [accountId], recordAffinity: false, signal: options.signal,
+      }),
+    }, model.provider, { sessionId, baseUrl: model.baseUrl, modelId: model.id }) : registry.resolver(model, sessionId);
     let selected: ApiKeyResolution;
     try {
       selected = retry ? await retry.resolve() : await resolver({ lastChance: false, error: undefined, signal: options.signal });
     } catch { return { kind: "skipped" }; }
     const credentialId = idOf(selected);
+    if (preferred !== undefined && credentialId !== preferred) return { kind: "skipped", reason: quotaBlock };
     if (retry && (credentialId === undefined || (credentialId === retry.credentialId) !== (retry.kind === "refresh"))) return { kind: "skipped" };
     const bearer = resolvedApiKeyBearer(selected);
     if (provider.billing !== "local" && !bearer) return { kind: "skipped" };
@@ -423,10 +438,12 @@ export class InferenceRouter {
     const blocked = () => {
       if (credentialId === undefined) return false;
       if (!auth.sessions.permits(model.provider, sessionId, credentialId)) return true;
-      if (planRate) {
-        const active = findCredential();
-        if (active?.credential.type !== "oauth" || active.disabledCause) return true;
-      }
+      const active = findCredential();
+      if (!active || active.disabledCause || (planRate && active.credential.type !== "oauth")) return true;
+      const sticky = auth.sessions.sticky?.(model.provider, sessionId);
+      if (sticky?.explicit && sticky.credentialId !== credentialId) return true;
+      if (accountId && (active.credential.type !== "oauth" || active.credential.accountId !== accountId ||
+          (admitted.model.accountAccess && !Object.hasOwn(admitted.model.accountAccess, accountId)))) return true;
       return auth.limits.credentialBlocks(model.provider, sessionId, model.id).some(block =>
         block.credentialId === credentialId && (block.blockedUntilMs ?? 0) > Date.now());
     };
@@ -485,7 +502,7 @@ export class InferenceRouter {
       // model ceiling. Cap that ceiling for this call, never the shared catalog.
       const dispatchModel = model.api === "anthropic-messages" && maxTokens < (model.maxTokens ?? 0)
         ? { ...model, maxTokens } : model;
-      const source = await this.#dispatch!(dispatchModel, { ...context, messages: normalizeMessagesForProvider(context.messages, model) }, {
+      const source = await this.#dispatch!(dispatchModel, { ...context, messages: route.messages }, {
         signal, sessionId, cursorRole: "main", maxTokens, toolChoice: options.toolChoice,
         apiKey: safeResolver, maxHttpAttempts: 1, maxRetryDelayMs: 0, preferWebsockets: false, deltaTunnel: false,
         ...(planRate || rate ? { serviceTier: "default" } : {}),
@@ -570,7 +587,7 @@ export class InferenceRouter {
                   // markReached blocks the failed account, which is now expected.
                   if (!this.#owns(session, options) || this.store.read().revision !== snapshot.revision ||
                       session.settings.revision !== settingsRevision) return;
-                  return resolver({ lastChance: false, error: undefined, signal: options.signal });
+                  return registry.resolver(model, sessionId)({ lastChance: false, error: undefined, signal: options.signal });
                 } finally { signal.removeEventListener("abort", cancel); }
               } };
             }

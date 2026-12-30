@@ -11,6 +11,8 @@ export interface QuotaWindow {
 }
 export interface QuotaDecision {
   mode: "confirmed" | "stale" | "unknown" | "exhausted";
+  /** In-memory OMP row that supplied the account-specific score, never a bearer. */
+  credentialId?: number;
   score: number;
   admitted: boolean;
   remaining?: number;
@@ -64,13 +66,19 @@ export function quotaFor(windows: readonly QuotaWindow[], route: { provider: str
   now: number, reserve: { reservePct: number; reserveMode: "soft" | "strict" },
 ): QuotaDecision {
   const threshold = reserve.reservePct / 100;
-  const strict = reserve.reserveMode === "strict" && threshold > 0;
+  const strict = reserve.reserveMode === "strict";
   let worst: QuotaDecision | undefined;
   let stale = false;
+  let accountScoped = false;
+  let matchedAccount = false;
   for (const record of windows) {
     const s = record.scope;
-    if (s.provider !== route.provider || (s.modelId !== undefined && s.modelId !== route.modelId) ||
-        (s.accountId !== undefined && s.accountId !== route.accountId)) continue;
+    if (s.provider !== route.provider || (s.modelId !== undefined && s.modelId !== route.modelId)) continue;
+    if (s.accountId !== undefined) {
+      accountScoped = true;
+      if (s.accountId !== route.accountId) continue;
+      matchedAccount = true;
+    }
     if (record.exhausted && record.resetsAt !== undefined && record.resetsAt > now) {
       return { mode: "exhausted", score: 0, admitted: false, remaining: 0, resetsAt: record.resetsAt };
     }
@@ -86,5 +94,6 @@ export function quotaFor(windows: readonly QuotaWindow[], route: { provider: str
     if (!worst || !admitted || decision.score < worst.score) worst = decision;
   }
   if (stale) return { mode: "stale", score: Math.min(worst?.score ?? 1, 0.1), admitted: !strict && (worst?.admitted ?? true) };
+  if (strict && accountScoped && !matchedAccount) return { mode: "unknown", score: 0, admitted: false };
   return worst ?? { mode: "unknown", score: 0.15, admitted: !strict };
 }

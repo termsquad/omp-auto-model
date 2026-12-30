@@ -4,7 +4,7 @@ import { capability, type Assessment } from "./capabilities";
 import type { RouteHistory } from "./history";
 import { getSupportedStandardEfforts } from "@oh-my-pi/pi-catalog/model-thinking";
 import { canTurnThinkingOff } from "@oh-my-pi/pi-coding-agent/thinking/levels";
-import type { Context, Model, ToolResultMessage } from "@oh-my-pi/pi-ai";
+import type { AssistantMessage, Context, Model, ToolResultMessage } from "@oh-my-pi/pi-ai";
 import type { AgentMessage } from "@oh-my-pi/pi-agent-core";
 import { MESSAGE_FRAMING_TOKENS, OUTPUT_FIT_HEADWAY_TOKENS, fitOutputTokensToContextWindow } from "@oh-my-pi/pi-agent-core/output-budget";
 import { repeatedTool } from "./tool-loop";
@@ -209,6 +209,7 @@ export function deriveCall(context: Context, previous?: TaskState, originals?: r
 }
 
 export interface Route extends Candidate {
+  messages: Context["messages"];
   effort: EffortChoice | "native";
   tier: Tier;
   score: number;
@@ -242,6 +243,50 @@ export function routingWeights(policy: Policy, task: TaskState) {
   return values.map((value, i) => value * ((task.preference === "speed" ? i === 4 : i === 7 || i === 8) ? 1.5 : 1));
 }
 
+// Wire syntax belongs to its issuer. A completed batch can travel as
+// canonical calls plus their original results, never as new tool requests.
+function toolHistory(messages: Context["messages"]) {
+  const batches: { index: number; source: AssistantMessage; portable?: AssistantMessage }[] = [];
+  for (const [index, source] of messages.entries()) {
+    if (source.role !== "assistant" || !source.content.some(b => b.type === "toolCall" &&
+        (b.thoughtSignature || b.rawBlock || b.customWireName || b.providerMetadata))) continue;
+    const pending = new Map<string, string>();
+    let safe = true;
+    for (const call of source.content) {
+      if (call.type !== "toolCall") continue;
+      if (!call.id || pending.has(call.id) || call.providerMetadata) safe = false;
+      pending.set(call.id, call.name);
+    }
+    for (let i = index + 1; i < messages.length; i++) {
+      const result = messages[i]!;
+      if (result.role !== "toolResult") break;
+      if (result.providerMetadata || pending.get(result.toolCallId) !== result.toolName) safe = false;
+      pending.delete(result.toolCallId);
+    }
+    if (!safe || pending.size) {
+      batches.push({ index, source });
+      continue;
+    }
+    const { providerPayload, ...message } = source;
+    const content = source.content.map(block => {
+      if (block.type !== "toolCall") return block;
+      const { thoughtSignature, rawBlock, customWireName, namespace, ...call } = block;
+      return call;
+    });
+    batches.push({ index, source, portable: { ...message, content } });
+  }
+  return (model: Model) => {
+    let projected = messages;
+    for (const { index, source, portable } of batches) {
+      if (source.provider === model.provider && source.api === model.api && source.model === model.id) continue;
+      if (!portable) return;
+      if (projected === messages) projected = messages.slice();
+      projected[index] = portable;
+    }
+    return normalizeMessagesForProvider(projected, model);
+  };
+}
+
 // Measurements belong to one immutable inference. Never trust a previous
 // provider's usage anchor as the token count of a different projection.
 export function measureContext(input: SelectionInput) {
@@ -252,33 +297,28 @@ export function measureContext(input: SelectionInput) {
     // Never call a tool's schema factory to simulate an inference.
     for (const tool of tools ?? []) framing.push(tool.name, tool.description, JSON.stringify(tool.parameters) ?? "");
   }
-  const limits = new Map<Model, { tokens: number; room: number; output: number }>();
+  const history = toolHistory(context.messages);
+  const limits = new Map<Model, { tokens: number; room: number; output: number; messages: Context["messages"] } | null>();
   for (const { model } of input.candidates) {
     if (!model.contextWindow || !model.maxTokens || limits.has(model)) continue;
     const window = Math.min(input.contextCap ?? Infinity, input.policy.routing.contextWindowCap ?? Infinity, model.contextWindow);
     const cap = Math.min(model.maxTokens, input.outputCap ?? Infinity, input.policy.routing.outputTokenCap ?? Infinity);
+    const messages = history(model);
+    if (!messages) { limits.set(model, null); continue; }
     const tokenizer = input.tokenizer(model);
-    const messages = normalizeMessagesForProvider(context.messages, model);
     const local = tokenizer.countMessages(messages) + (framing.length ? tokenizer.countTokens(framing) : 0);
     const tokens = local + Math.ceil(local / 10) + messages.length * MESSAGE_FRAMING_TOKENS;
     const room = window - tokens - (outputFitHeadway(model) ?? OUTPUT_FIT_HEADWAY_TOKENS);
     const fitted = fitOutputTokensToContextWindow(model, messages === context.messages ? context : { ...context, messages }, cap, tokenizer);
     const output = Math.min(room, cap, fitted.maxTokens ?? cap);
-    if (Number.isSafeInteger(output) && output > 0) limits.set(model, { tokens, room, output });
+    if (Number.isSafeInteger(output) && output > 0) limits.set(model, { tokens, room, output, messages });
   }
   return limits;
 }
 
 export function selectRoutes(input: SelectionInput, limits = measureContext(input)): Route[] {
-  const { policy, context, need, previous } = input;
+  const { policy, need, previous } = input;
   const result: Route[] = [];
-  let bound: { provider: string; api: string; model: string } | undefined;
-  for (const message of context.messages) {
-    if (message.role !== "assistant" || !message.content.some(block =>
-      block.type === "toolCall" && (block.thoughtSignature || block.rawBlock || block.customWireName))) continue;
-    if (bound && (bound.provider !== message.provider || bound.api !== message.api || bound.model !== message.model)) return [];
-    bound = message;
-  }
   const weight = routingWeights(policy, need.task);
   const divisor = weight.reduce((sum, value) => sum + value, 0);
   // When the judge cannot see the risk, prefer more reasoning without excluding
@@ -292,14 +332,12 @@ export function selectRoutes(input: SelectionInput, limits = measureContext(inpu
   for (const candidate of input.candidates) {
     const { model, key } = candidate;
     if (input.skip?.has(key)) { input.reject?.(key, "already attempted"); continue; }
-    if (bound && (bound.provider !== model.provider || bound.api !== model.api || bound.model !== model.id)) {
-      input.reject?.(key, "signed tool history"); continue;
-    }
     const configured = policy.models[key];
     const provider = policy.providers[model.provider]!;
     if (need.vision && (!model.input.includes("image") || candidate.coverage.rate)) { input.reject?.(key, "vision"); continue; }
     if (need.requiresTools && model.supportsTools === false) { input.reject?.(key, "tools"); continue; }
     const fit = limits.get(model);
+    if (fit === null) { input.reject?.(key, "nonportable tool batch"); continue; }
     if (!fit || fit.output < minimumOutput) { input.reject?.(key, "context"); continue; }
     if (model.omitMaxOutputTokens && (policy.routing.outputTokenCap !== undefined || (input.outputCap ?? Infinity) < (model.maxTokens ?? 0))) {
       input.reject?.(key, "unenforceable output limit"); continue;
@@ -337,7 +375,7 @@ export function selectRoutes(input: SelectionInput, limits = measureContext(inpu
         Math.min(1, quota.score * provider.priority), price, speed, cache, Math.min(1, fit.room / (2 * minimumOutput)), sample?.reliability ?? .8, specialty];
       const score = dimensions.reduce((sum, value, i) => sum + value * weight[i]!, 0) / divisor;
       if (!best || score > best.score) best = { ...candidate, effort, tier, score, quota, outputFit, outputLimit: fit.output,
-        assessment, expectedUsd, dimensions };
+        assessment, expectedUsd, dimensions, messages: fit.messages };
     }
     if (best) result.push(best);
     else input.reject?.(key, "capability or effort");

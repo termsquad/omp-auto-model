@@ -60,9 +60,14 @@ export function contract(dir: string, scenario = "continuity", allowed = [A, B],
           const calls = context.messages.flatMap(m => m.role === "assistant" ? m.content.flatMap(b => b.type === "toolCall" ? [b.id] : []) : []);
           trace({ event: "send", provider, id: options?.sessionId, role: options?.cursorRole, effort: options?.reasoning,
             maxTokens: options?.maxTokens, tools: context.tools?.map(t => t.name), calls, results: results.map(m => m.toolCallId) });
+          if (scenario === "handoff-routed") {
+            trace({ event: "history", provider, batch: context.messages.flatMap(m =>
+              m.role === "assistant" ? m.content.filter(block => block.type === "toolCall") : []) });
+          }
           const hit = provider === A ? ++requestsA : 0;
           const firstHandoff = handoff && hit === 1;
           const tool = { type: "toolCall", id: firstHandoff ? "call_contract_todo" : repeated ? `check-${results.length}` : CALL_ID,
+            ...(scenario === "handoff-routed" ? { thoughtSignature: "opaque", rawBlock: "fixture-wire", customWireName: "fixture-custom" } : {}),
             name: firstHandoff ? "todo" : handoff ? "write" : scenario === "herdr" ? "ask"
               : scenario === "mcp-quota" ? context.tools?.find(tool => tool.name.endsWith("_increment"))?.name ?? "missing_fixture_mcp"
               : effectTool,

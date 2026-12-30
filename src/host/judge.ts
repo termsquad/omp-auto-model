@@ -41,7 +41,7 @@ const stencilChat = modelOrigin("https://cloud.stencil.so/v1")!;
 export function judgeDestination(model: Model, policy: Policy) {
   const grant = policy.providers[model.provider];
   if (!isJudgmentApi(model.api) || !grant?.enabled || !grant.hardCapConfirmed || grant.billing !== "subscription" ||
-      grant.allowOverage || grant.budget?.maxUsd !== undefined || (grant.reserveMode === "strict" && grant.reservePct > 0) || policy.models[modelKey(model)]?.enabled === false) return;
+      grant.allowOverage || grant.budget?.maxUsd !== undefined || grant.reserveMode === "strict" || policy.models[modelKey(model)]?.enabled === false) return;
   const origin = modelOrigin(model.baseUrl);
   if (!origin) return;
   if (model.provider === "stencil") {
@@ -123,7 +123,7 @@ function redactedExcerpt(context: Context, session: AgentSession, need: CallNeed
 
 type Axis = "difficulty" | "reasoning" | "task type";
 type Advice = {
-  floor: Tier; kind: TaskKind; judge: string; source: "judge" | "cached"; riskAssessed: boolean;
+  floor: Tier; kind: TaskKind; judge: string; source: "judge" | "cached" | "omp"; riskAssessed: boolean;
   local: readonly Axis[];
 };
 type Assessment = Advice | { source: "low-confidence"; judge: string };
@@ -136,6 +136,30 @@ interface AdvisorInput {
   stillAllowed: () => boolean;
   signal?: AbortSignal;
 }
+// OMP classifies before appending the user message. A resolved level alone
+// can be provisional or left over from an earlier turn, not a Jev verdict.
+function autoThinkingAdvice(session: AgentSession, need: CallNeeds, model: Model): Assessment | undefined {
+  if (need.inherited || need.stage !== "intake") return;
+  const branch = session.sessionManager.getBranch();
+  for (let i = branch.length - 1; i >= 0; i--) {
+    const entry = branch[i]!;
+    if (entry.type === "reset_boundary" || entry.type === "model_change") return;
+    if (entry.type === "message") {
+      if (entry.message.role !== "user" || entry.message.timestamp !== need.task.timestamp) return;
+      continue;
+    }
+    if (entry.type !== "model_usage" || entry.purpose !== "auto-thinking") continue;
+    if (entry.provider !== model.provider || entry.model !== model.id || entry.api !== model.api || entry.stopReason !== "stop") return;
+    const level = entry.judgment?.answers.level;
+    if (!Array.isArray(level) || level.length !== 2 || level[0] !== session.autoResolvedThinkingLevel()) return;
+    const judge = modelKey(model);
+    if (!Number.isFinite(level[1]) || level[1] < .65 || level[1] > 1) return { source: "low-confidence", judge };
+    const floor = level[0] === "max" || level[0] === "xhigh" ? 4 : level[0] === "high" ? 3 : level[0] === "medium" ? 2 : 1;
+    return { source: "omp", judge, floor: Math.max(need.floor, floor) as Tier, kind: need.kind,
+      local: ["difficulty", "task type"], riskAssessed: false };
+  }
+}
+
 export class NativeAdvisor {
   #last: { task: number; signature: string; at: number; slot: string; floor: Tier; kind: TaskKind; stage: string; vision: boolean; critical: boolean } | undefined;
   #cache = new Map<string, { expires: number; advice: Advice }>();
@@ -178,11 +202,6 @@ export class NativeAdvisor {
     const last = this.#last;
     const slot = `${session.sessionId}:${modelKey(model)}:${origin.originHash}`;
     const freshTask = last?.task !== need.task.timestamp || last.slot !== slot;
-    if (freshTask && session.configuredThinkingLevel() === "auto") {
-      this.#last = { task: need.task.timestamp, signature, at: now, slot, floor: need.floor, kind: need.kind,
-        stage: need.stage, vision: need.vision, critical: need.task.critical };
-      return;
-    }
     // A follow-up may reuse an authorized decision, never submit the earlier
     // prompt's keywords as a new task (including after a restart or branch).
     if (freshTask && need.inherited) return;
@@ -203,7 +222,17 @@ export class NativeAdvisor {
     this.#pending = undefined;
     this.#last = { task: need.task.timestamp, signature, at: now, slot, floor: need.floor, kind: need.kind,
       stage: need.stage, vision: need.vision, critical: need.task.critical };
+    if (freshTask && session.configuredThinkingLevel() === "auto") {
+      const assessment = autoThinkingAdvice(session, need, model);
+      if (assessment?.source === "omp") this.#remember(cacheKey, assessment);
+      return assessment;
+    }
     return this.#ask(input, model, signature, cacheKey, excerpt, grant.budget);
+  }
+
+  #remember(key: string, advice: Advice) {
+    if (this.#cache.size >= 64) this.#cache.delete(this.#cache.keys().next().value!);
+    this.#cache.set(key, { expires: this.#now() + 600_000, advice });
   }
 
   async #ask(input: AdvisorInput, model: Model,
@@ -284,8 +313,7 @@ export class NativeAdvisor {
         judge: modelKey(model), source: "judge",
         riskAssessed: !local.length && !!excerpt?.riskCount && excerpt.riskCount === need.task.risks?.length,
       };
-      if (this.#cache.size >= 64) this.#cache.delete(this.#cache.keys().next().value!);
-      this.#cache.set(key, { expires: this.#now() + 600_000, advice });
+      this.#remember(key, advice);
       return advice;
     } catch {
       if (++this.#failures >= 2) { this.#failures = 0; this.#blockedUntil = this.#now() + 60_000; }

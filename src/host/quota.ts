@@ -53,19 +53,27 @@ export class QuotaCache {
   rank(session: AgentSession, candidate: Candidate, reserve: ProviderPolicy, now: number) {
     const windows = this.windows(candidate);
     const { provider, id: modelId } = candidate.model;
-    const baseline = quotaFor(windows, { provider, modelId }, now, reserve);
-    if (!windows.some(window => window.scope.accountId !== undefined)) return baseline;
+    if (!windows.some(({ scope }) => scope.accountId !== undefined && (!scope.modelId || scope.modelId === modelId))) {
+      return quotaFor(windows, { provider, modelId }, now, reserve);
+    }
     const auth = session.modelRegistry.authStorage;
+    const sticky = auth.sessions.sticky?.(provider, session.sessionId);
     const blocks = auth.limits.credentialBlocks(provider, session.sessionId, modelId);
+    const access = candidate.model.accountAccess;
     let best: ReturnType<typeof quotaFor> | undefined;
     for (const row of auth.credentials.list(provider)) {
       if (row.disabledCause || row.credential.type !== "oauth" || !row.credential.accountId ||
+          (sticky?.explicit && sticky.credentialId !== row.id) ||
+          (access && !Object.hasOwn(access, row.credential.accountId)) ||
           !auth.sessions.permits(provider, session.sessionId, row.id) ||
           blocks.some(block => block.credentialId === row.id && (block.blockedUntilMs ?? 0) > now)) continue;
       const next = quotaFor(windows, { provider, modelId, accountId: row.credential.accountId }, now, reserve);
-      if (!best || (next.admitted && (!best.admitted || next.score > best.score))) best = next;
+      if (!best || (next.admitted && (!best.admitted || next.score > best.score ||
+          (next.score === best.score && row.id === sticky?.credentialId)))) {
+        best = { ...next, credentialId: row.id };
+      }
     }
-    return best ?? baseline;
+    return best ?? quotaFor(windows, { provider, modelId }, now, reserve);
   }
 
   async update(session: AgentSession, candidates: readonly Candidate[], options: {

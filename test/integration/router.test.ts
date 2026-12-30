@@ -7,7 +7,7 @@ import { A, ALIAS, B } from "../fixtures/omp-contract";
 import { sdk } from "../fixtures/sdk-contract";
 
 test("production router changes effort and provider at the write boundary, with Prewalk and a separate shell pending", async () => {
-  const { trace, model, sideResult } = await sdk("handoff-routed", {
+  const { trace, model, sideResult, messages } = await sdk("handoff-routed", {
     launcher: true, productRouter: true, model: `${A}/shared`, prompt: "Design the migration architecture",
     prewalkAuto: "escalate",
     async beforePrompt(session) {
@@ -31,6 +31,21 @@ test("production router changes effort and provider at the write boundary, with 
   ]);
   expect(trace.filter(entry => entry.event === "external-handoff")).toEqual([]);
   expect(trace.filter(entry => entry.event === "write-effect")).toHaveLength(1);
+  const history = trace.filter(entry => entry.event === "history");
+  expect(history[1]).toMatchObject({ provider: A, batch: [
+    { id: "call_contract_todo", thoughtSignature: "opaque", rawBlock: "fixture-wire", customWireName: "fixture-custom" },
+  ] });
+  // OMP may issue a reminder about the unfinished todo. Each B request
+  // must still contain exactly one copy of each completed operation.
+  for (const entry of history.filter(entry => entry.provider === B)) {
+    expect(entry).toMatchObject({ batch: [
+      { id: "call_contract_todo", name: "todo" },
+      { id: "call_contract_7", name: "write", arguments: { path: "effect.txt", content: "written once\n" } },
+    ] });
+    expect(JSON.stringify(entry)).not.toMatch(/thoughtSignature|rawBlock|customWireName/);
+  }
+  const original = messages.flatMap(m => m.role === "assistant" ? m.content.filter(b => b.type === "toolCall") : []);
+  expect(original.map(call => call.thoughtSignature)).toEqual(["opaque", "opaque"]);
   expect(sideResult).toMatchObject({ cancelled: false, output: expect.stringContaining("side finished") });
   expect(model?.provider).toBe(ALIAS);
 });

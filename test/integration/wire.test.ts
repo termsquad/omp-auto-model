@@ -248,7 +248,7 @@ test.each([
 
 test.each([
   ["openai-codex", "oauth", undefined], ["openai-codex", "api-key", undefined],
-  ["openai-codex", "oauth", 1024],
+  ["openai-codex", "oauth", 1024], ["openai-codex", "rotate", undefined],
   ["anthropic", "oauth", 1024], ["anthropic", "api-key", 1024],
 ] as const)("bundled %s %s: require OAuth and enforce output cap %s", async (provider, login, outputTokenCap) => {
   const claude = provider === "anthropic";
@@ -265,9 +265,16 @@ test.each([
       async beforePrompt(session) {
         const auth = session.modelRegistry.authStorage;
         auth.usage.reports = async () => null;
-        if (login === "oauth") await auth.credentials.set(provider, {
-          type: "oauth", access: token, refresh: "synthetic-only", expires: Date.now() + 600_000, accountId: "synthetic",
-        });
+        const oauth = { type: "oauth" as const, access: token, refresh: "synthetic-only", expires: Date.now() + 600_000, accountId: "synthetic" };
+        if (login === "rotate") {
+          await auth.credentials.set(provider, [{ ...oauth, accountId: "empty", access: "synthetic-empty" }, oauth]);
+          const empty = auth.credentials.list(provider)[0]!.id;
+          expect(auth.sessions.pin(provider, session.sessionId, empty, { restoredAtMs: Date.now() })).toBe(true);
+          auth.usage.reports = async () => ["empty", "synthetic"].map(accountId => ({
+            provider, fetchedAt: Date.now(), limits: [{ id: "balance", label: "Plan", scope: { provider, accountId },
+              amount: { unit: "percent", remainingFraction: accountId === "empty" ? 0 : .9 } }],
+          }));
+        } else if (login === "oauth") await auth.credentials.set(provider, oauth);
         else auth.keys.setRuntime(provider, token);
         globalThis.fetch = Object.assign(async (input: string | URL | Request, init?: RequestInit) => {
           const request = new Request(input, init);
@@ -300,6 +307,7 @@ test.each([
         const store = new PolicyStore(session.sessionManager.getCwd());
         store.save(store.read(), policySchema.parse({ version: 1, routing: { outputTokenCap },
           providers: { [provider]: {
+            reserveMode: login === "rotate" ? "strict" : "soft",
             enabled: true, billing: "subscription", coverage: "capped-plan", hardCapConfirmed: true, originHash: modelOrigin(base)!.originHash,
           } }, models: { [`${provider}/${modelId}`]: { enabled: true, tier: 2, covered: claude } },
         }));
@@ -309,7 +317,7 @@ test.each([
     });
     expect(model?.provider).toBe(ALIAS);
     // Codex omits the output limit on the wire, so a requested cap must block it.
-    if (login === "oauth" && (claude || outputTokenCap === undefined)) {
+    if (login !== "api-key" && (claude || outputTokenCap === undefined)) {
       expect(destinations).toEqual([`${base}${path}`]);
       expect(messages.at(-1)).toMatchObject({ role: "assistant", provider, model: modelId, stopReason: "stop",
         content: [{ type: "text", text: claude ? "Wire fixture done" : "Codex fixture done" }], usage: { input: claude ? 21 : 26, output: 4 } });

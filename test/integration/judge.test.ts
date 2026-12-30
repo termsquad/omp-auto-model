@@ -186,6 +186,9 @@ const observed = {
 
 for (const [mode, answers, route, effort, explanation] of [
   ["approved", design, B, "high", "code 2 → architecture 3"],
+  ["auto-high", { level: answer("high") }, B, "high", "code 2 → code 3"],
+  ["auto-uncertain", { level: answer("high", .4) }, A, "medium", "Low confidence from stencil/jev-1.16.0"],
+  ["strict-zero", design, A, "medium", "Local classification: code 2"],
   ["observed 92/97/39", observed, B, "high", "code 2 → code 3 · Local: reasoning"],
   ["weak-kind", { ...design, kind: answer("architecture", .63) }, B, "high", "code 2 → code 3 · Local: task type"],
   ["weak-difficulty", { ...design, difficulty: answer("standard", .2) }, B, "high", "code 2 → architecture 3 · Local: difficulty"],
@@ -209,6 +212,7 @@ for (const [mode, answers, route, effort, explanation] of [
     const risk = mode.startsWith("risk-");
     const critical = mode === "critical";
     const followUp = mode === "observed 92/97/39";
+    const autoThinking = mode.startsWith("auto-");
     const original = globalThis.fetch;
     const calls: string[] = [];
     let request: { body: string; redirect?: RequestRedirect } | undefined;
@@ -223,8 +227,9 @@ for (const [mode, answers, route, effort, explanation] of [
     }, { preconnect() {} });
     try {
       const { trace, notifications, model } = await sdk("plain", {
-        launcher: true, productRouter: true, model: `${A}/shared`,
-        prompt: critical ? "Verifica los permisos de private_identifier." :
+        launcher: true, productRouter: true, model: `${A}/shared`, autoThinking,
+        prompt: autoThinking ? `Implement the ${mode} subsystem and compare two approaches.` :
+          critical ? "Verifica los permisos de private_identifier." :
           risk ? "Implement per-user state isolation for private_identifier." :
           "Revisa un sistema distribuido con concurrencia en private_identifier y explica dos alternativas. Revisa también diseño_privado.",
         async beforePrompt(session) {
@@ -243,11 +248,13 @@ for (const [mode, answers, route, effort, explanation] of [
             classifier: { selector: "@judge", approvedModel: mode === "unapproved" ? null : judge,
               originHash: modelOrigin(root)!.originHash, allowExcerpt: true },
             providers: { [A]: grant(`https://${A}.invalid`), [B]: grant(`https://${B}.invalid`),
-              stencil: grant(mode === "different-root" ? `${root}/other` : `${root}/v1`) },
+              stencil: { ...grant(mode === "different-root" ? `${root}/other` : `${root}/v1`),
+                reserveMode: mode === "strict-zero" ? "strict" : "soft" } },
               models: { [`${A}/shared`]: { tier: 2, speed: .95, enabled: true }, [`${B}/shared`]: { tier: critical ? 4 : 3, speed: .1, enabled: true } },
           }));
           await session.prompt("/auto on");
           await session.prompt("/auto effort auto");
+          if (autoThinking) expect(session.configuredThinkingLevel()).toBe("auto");
         },
         async afterPrompt(session) {
           await session.prompt("/auto explain");
@@ -257,10 +264,12 @@ for (const [mode, answers, route, effort, explanation] of [
           }
         },
       });
-      const consulted = !["different-root", "unapproved", "missing-oauth"].includes(mode);
+      const consulted = !["different-root", "unapproved", "missing-oauth", "strict-zero"].includes(mode);
       expect(model?.provider).toBe(ALIAS);
       expect(calls).toEqual(consulted ? [`${root}/v1/systemone`] : []);
-      if (consulted) {
+      if (autoThinking) {
+        expect(Object.keys(JSON.parse(request!.body).questions)).toEqual(["level"]);
+      } else if (consulted) {
         expect(request?.redirect).toBe("error");
         const body = JSON.parse(request!.body);
         expect(body.model).toBe("jev-1.16.0");

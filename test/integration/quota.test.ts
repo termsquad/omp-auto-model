@@ -28,9 +28,23 @@ test("a quota shared across models is still bound to the exact credential accoun
   expect(check()).toMatchObject({ mode: "unknown", admitted: false });
 });
 
-for (const mode of ["exact", "wrong-account", "offline", "metered"] as const) {
+test("strict zero requires a current positive balance; soft zero still permits uncertainty", () => {
+  const now = Date.UTC(2026, 0, 5);
+  const route = { provider: A, modelId: "shared", accountId: "user" };
+  const windows = normalizeQuota([report("user", .001, now)], now);
+  const strict = { reservePct: 0, reserveMode: "strict" as const };
+  expect(quotaFor([], route, now, strict)).toMatchObject({ mode: "unknown", admitted: false });
+  expect(quotaFor(windows, route, now, strict)).toMatchObject({ mode: "confirmed", admitted: true });
+  expect(quotaFor(windows, route, now + 60_000, strict)).toMatchObject({ mode: "stale", admitted: false });
+  expect(quotaFor(normalizeQuota([report("user", 0, now)], now), route, now, strict)).toMatchObject({ mode: "exhausted", admitted: false });
+  expect(quotaFor([], route, now, { ...strict, reserveMode: "soft" }).admitted).toBe(true);
+});
+
+for (const mode of ["exact", "wrong-account", "better-pace", "pinned", "restricted", "revoked", "mismatch", "offline", "metered"] as const) {
   test(`/auto usage refresh respects destination permissions and ${mode}`, async () => {
     const probes: string[] = [];
+    const signed: number[] = [];
+    let funded: number, first: number;
     const { trace, notifications } = await sdk("quota-probe", {
       launcher: true, productRouter: true, model: `${A}/shared`, prompt: "Fix a typo",
       async beforePrompt(session) {
@@ -46,12 +60,21 @@ for (const mode of ["exact", "wrong-account", "offline", "metered"] as const) {
         const auth = session.modelRegistry.authStorage;
         const account = (accountId: string) => ({ accountId, type: "oauth" as const, access: `fixture-${accountId}`, refresh: "fixture-refresh", expires: Date.now() + 120_000 });
         await auth.credentials.set(A, [account("depleted"), account("funded")]);
-        const selected = auth.credentials.list(A)[mode === "wrong-account" ? 0 : 1]!;
-        const native = session.modelRegistry.resolver.bind(session.modelRegistry);
-        session.modelRegistry.resolver = (target, options) => {
-          if (typeof target === "string") return native(target, typeof options === "object" ? options : undefined);
-          if (target.provider === A) return () => ({ apiKey: "fixture-only", credentialId: selected.id });
-          return native(target, typeof options === "string" ? options : undefined);
+        const rows = auth.credentials.list(A);
+        funded = rows[1]!.id;
+        first = rows[0]!.id;
+        const preferred = mode === "exact" ? funded : first;
+        // The fixture extension's static key would override OMP's OAuth pin.
+        auth.keys.removeConfig(A);
+        if (mode === "pinned") expect(auth.sessions.pin(A, session.sessionId, first)).toBe(true);
+        if (mode === "restricted") auth.sessions.restrict(A, session.sessionId, ["account:depleted"]);
+        const native = auth.keys.getWithCredential.bind(auth.keys);
+        auth.keys.getWithCredential = async (target, sessionId, options) => {
+          if (target !== A) return native(target, sessionId, options);
+          if (mode === "revoked") auth.sessions.restrict(A, session.sessionId, []);
+          const credentialId = options?.accountIds?.includes("funded") && mode !== "mismatch" ? funded : preferred;
+          signed.push(credentialId);
+          return { apiKey: "fixture-only", credentialId };
         };
         // Supply native readiness without registering an adapter for inbound status/polling.
         auth.usage.providerFor = () => ({}) as NonNullable<ReturnType<typeof auth.usage.providerFor>>;
@@ -61,24 +84,32 @@ for (const mode of ["exact", "wrong-account", "offline", "metered"] as const) {
           probes.push(`reports:${options.provider}:${options.background}`);
           expect(options.baseUrlResolver?.(A)).toBe(model.baseUrl);
           const now = Date.now();
-          return [report("depleted", 0, now), report("funded", .11, now)];
+          return [report("depleted", mode === "better-pace" || mode === "pinned" ? .2 : 0, now), report("funded", .85, now)];
         };
         if (mode === "offline") cfgOffline.override(session.settings, true);
         await session.prompt("/auto usage refresh");
         await session.prompt("/auto on");
         if (mode === "metered") expect(session.model?.provider).toBe(A);
+        signed.length = 0;
       },
     });
     const sends = trace.filter(entry => entry.event === "send").map(entry => entry.provider);
-    expect(probes).toEqual(mode === "exact" || mode === "wrong-account" ? [`invalidate:${A}`, `reports:${A}:false`] : []);
+    const refresh = mode !== "offline" && mode !== "metered";
+    expect(probes).toEqual(refresh ? [`invalidate:${A}`, `reports:${A}:false`] : []);
     if (mode === "metered") {
       // The physical control case is unchanged. The metered entry cannot arm Auto.
       expect(sends).toEqual([A]);
+    } else if (mode === "pinned") {
+      expect(sends).toEqual([A]);
+      expect(signed).toEqual([first!]);
+    } else if (mode === "exact" || mode === "wrong-account" || mode === "better-pace") {
+      expect(sends).toEqual([A]);
+      expect(signed).toEqual([funded!]);
     } else {
-      expect(sends).toEqual(mode === "exact" ? [A] : []);
+      expect(sends).toEqual([]);
     }
     if (mode === "offline") expect(notifications.join("\n")).toContain("OMP is offline.");
-    if (mode === "exact" || mode === "wrong-account") expect(notifications.join("\n")).toContain("Quota refreshed.");
+    if (refresh) expect(notifications.join("\n")).toContain("Quota refreshed.");
     if (mode === "metered") expect(notifications.join("\n")).toContain("Spending limit cannot be verified");
   });
 }

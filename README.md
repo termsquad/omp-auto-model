@@ -8,14 +8,14 @@ A quick edit and a failing test can need different models. Auto can switch betwe
 
 ## Get started
 
-**Local beta** · Bun 1.5.0 · OMP 19.8.15 · Not published to npm
-
-From the directory containing the verified package:
+**Beta** · Requires Bun 1.5.0 · Includes OMP 19.8.15
 
 ```sh
-npm install -g --ignore-scripts ./omp-auto-model-0.1.0-beta.1.tgz
+npm install -g --ignore-scripts omp-auto-model@0.1.0-beta.1
 omp-auto
 ```
+
+Installing from a local build? Replace `omp-auto-model@0.1.0-beta.1` with `./omp-auto-model-0.1.0-beta.1.tgz`.
 
 1. Open `/auto models` and choose a provider. Nothing is enabled by default.
 2. Select **Configure billing and destination**. Confirm the endpoint and coverage for every eligible account.

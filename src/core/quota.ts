@@ -1,0 +1,90 @@
+import type { UsageAmount, UsageReport, UsageScope } from "@oh-my-pi/pi-ai/usage";
+
+const DAY = 86_400_000;
+export interface QuotaWindow {
+  scope: UsageScope;
+  fetchedAt: number;
+  remaining?: number;
+  resetsAt?: number;
+  durationMs?: number;
+  exhausted: boolean;
+}
+export interface QuotaDecision {
+  mode: "confirmed" | "stale" | "unknown" | "exhausted";
+  score: number;
+  admitted: boolean;
+  remaining?: number;
+  resetsAt?: number;
+}
+
+const fraction = (value: number | undefined): value is number =>
+  typeof value === "number" && Number.isFinite(value) && value >= 0 && value <= 1;
+
+function remainingOf(amount: UsageAmount): number | undefined {
+  const { remainingFraction, usedFraction, limit, remaining, used } = amount;
+  if ((remainingFraction !== undefined && !fraction(remainingFraction)) || (usedFraction !== undefined && !fraction(usedFraction))) return;
+  if (limit !== undefined && (!Number.isFinite(limit) || limit <= 0)) return;
+  if (remaining !== undefined && (!Number.isFinite(remaining) || remaining < 0 || (limit !== undefined && remaining > limit))) return;
+  if (used !== undefined && (!Number.isFinite(used) || used < 0 || (limit !== undefined && used > limit))) return;
+  let value: number | undefined;
+  for (const candidate of [remainingFraction, usedFraction === undefined ? undefined : 1 - usedFraction,
+    remaining !== undefined && limit !== undefined ? remaining / limit : undefined,
+    used !== undefined && limit !== undefined ? 1 - used / limit : undefined]) {
+    if (candidate === undefined) continue;
+    if (value !== undefined && Math.abs(value - candidate) > 0.02) return;
+    value = value === undefined ? candidate : Math.min(value, candidate);
+  }
+  return value;
+}
+
+export function normalizeQuota(reports: readonly UsageReport[], now: number): QuotaWindow[] {
+  const groups = new Map<string, QuotaWindow>();
+  for (const report of reports) {
+    if (!Number.isFinite(report.fetchedAt) || report.fetchedAt < 0 || report.fetchedAt > now + 30_000) continue;
+    for (const limit of report.limits) {
+      const { scope } = limit;
+      if (scope.provider !== report.provider) continue;
+      const remaining = limit.status === "exhausted" ? 0 : remainingOf(limit.amount);
+      if (remaining === undefined) continue;
+      const { resetsAt, durationMs } = limit.window ?? {};
+      if ((durationMs !== undefined && (!Number.isFinite(durationMs) || durationMs <= 0)) ||
+          (resetsAt !== undefined && (!Number.isFinite(resetsAt) || resetsAt < 0))) continue;
+      const key = JSON.stringify([scope.provider, scope.orgId, scope.projectId,
+        scope.accountId, scope.modelId, scope.tier, scope.sharedGroup,
+        scope.windowId ?? limit.window?.id ?? durationMs ?? limit.id, limit.amount.unit]);
+      const previous = groups.get(key);
+      if (previous && (previous.fetchedAt > report.fetchedAt || (previous.fetchedAt === report.fetchedAt && previous.remaining! <= remaining))) continue;
+      groups.set(key, { scope, fetchedAt: report.fetchedAt, remaining, resetsAt, durationMs, exhausted: remaining === 0 });
+    }
+  }
+  return [...groups.values()];
+}
+
+export function quotaFor(windows: readonly QuotaWindow[], route: { provider: string; modelId: string; accountId?: string },
+  now: number, reserve: { reservePct: number; reserveMode: "soft" | "strict" },
+): QuotaDecision {
+  const threshold = reserve.reservePct / 100;
+  const strict = reserve.reserveMode === "strict" && threshold > 0;
+  let worst: QuotaDecision | undefined;
+  let stale = false;
+  for (const record of windows) {
+    const s = record.scope;
+    if (s.provider !== route.provider || (s.modelId !== undefined && s.modelId !== route.modelId) ||
+        (s.accountId !== undefined && s.accountId !== route.accountId)) continue;
+    if (record.exhausted && record.resetsAt !== undefined && record.resetsAt > now) {
+      return { mode: "exhausted", score: 0, admitted: false, remaining: 0, resetsAt: record.resetsAt };
+    }
+    if ((record.resetsAt !== undefined && record.resetsAt <= now) || now - record.fetchedAt > 300_000) { stale = true; continue; }
+    if (record.remaining === undefined) continue;
+    const remaining = record.remaining;
+    if (remaining === 0) return { mode: "exhausted", score: 0, admitted: false, remaining, resetsAt: record.resetsAt };
+    const duration = record.durationMs ?? (record.resetsAt === undefined ? undefined : 30 * DAY);
+    const fractionToReset = duration && record.resetsAt !== undefined ? Math.max(0.05, Math.min(1, (record.resetsAt - now) / duration)) : 1;
+    const pace = Math.max(0, (remaining - threshold) / (1 - threshold)) / fractionToReset;
+    const admitted = !strict || remaining > threshold;
+    const decision: QuotaDecision = { mode: "confirmed", score: pace / (1 + pace), admitted, remaining, resetsAt: record.resetsAt };
+    if (!worst || !admitted || decision.score < worst.score) worst = decision;
+  }
+  if (stale) return { mode: "stale", score: Math.min(worst?.score ?? 1, 0.1), admitted: !strict && (worst?.admitted ?? true) };
+  return worst ?? { mode: "unknown", score: 0.15, admitted: !strict };
+}

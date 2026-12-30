@@ -135,6 +135,7 @@ interface AdvisorInput {
   ledger: () => UsageLedger;
   stillAllowed: () => boolean;
   signal?: AbortSignal;
+  onRequest?: (outcome: "answered" | "uncertain") => void;
 }
 // OMP classifies before appending the user message. A resolved level alone
 // can be provisional or left over from an earlier turn, not a Jev verdict.
@@ -320,6 +321,9 @@ export class NativeAdvisor {
     } finally {
       signal.removeEventListener("abort", cancel);
       if (lease) ledger?.settle(lease, !sent ? { state: "released" } : answered ? { state: "settled", usd: 0 } : { state: "uncertain" });
+      if (sent) {
+        try { input.onRequest?.(answered ? "answered" : "uncertain"); } catch { /* Observation is optional. */ }
+      }
     }
   }
 }

@@ -136,7 +136,10 @@ export const createLauncherSession: typeof createAgentSession = async options =>
   const nativeAfterTool = agent.afterToolCall;
   const afterTool: typeof nativeAfterTool = async (context, signal) => {
     const output = await nativeAfterTool?.(context, signal);
-    if (isAuto(session.model)) await disarmPending();
+    if (isAuto(session.model)) {
+      await disarmPending();
+      router.observeTool(context, output);
+    }
     return output;
   };
   agent.afterToolCall = afterTool;

@@ -42,11 +42,15 @@ export function contract(dir: string, scenario = "continuity", allowed = [A, B],
   const sessions = new Map<string, { ctx: ExtensionContext; settings: Settings; busy: boolean }>();
   const handoff = scenario.startsWith("handoff-");
   const fault = ["quota", "mcp-quota", "partial", "transport-cut", "revoked", "auth-recovery", "account-cap", "forbidden", "server-no-retry"].includes(scenario);
+  const outcome = scenario === "outcome-repair" || scenario === "outcome-clean" || scenario === "outcome-cross";
+  const outcomeCross = scenario === "outcome-cross";
   const failedCheck = scenario === "failed-check" || scenario === "environment-check";
   const repeated = scenario === "duplicate-check" || scenario === "persistent-check";
-  const effectTool = failedCheck || repeated ? "check" : TOOL;
-  const withTool = fault || failedCheck || scenario === "invalid-call" || scenario === "continuity" || scenario === "herdr";
+  const effectTool = failedCheck || repeated || outcome ? "check" : TOOL;
+  const withTool = fault || failedCheck || outcome || scenario === "invalid-call" || scenario === "continuity" || scenario === "herdr";
   let requestsA = 0;
+  let outcomeSends = 0;
+  let outcomeChecks = 0;
   // Custom API names, unlike model registries, are process-wide in OMP.
   const instance = crypto.randomUUID();
   return pi => {
@@ -65,11 +69,22 @@ export function contract(dir: string, scenario = "continuity", allowed = [A, B],
               m.role === "assistant" ? m.content.filter(block => block.type === "toolCall") : []) });
           }
           const hit = provider === A ? ++requestsA : 0;
+          const send = outcomeCross ? ++outcomeSends : hit;
+          const outcomeCall = (() => {
+            if (!outcome) return undefined;
+            const write1 = { type: "toolCall", id: "outcome-w1", name: "write", arguments: { path: "effect.txt", content: "v1\n" } } as const;
+            const check1 = { type: "toolCall", id: "outcome-c1", name: "check", arguments: {} } as const;
+            const write2 = { type: "toolCall", id: "outcome-w2", name: "write", arguments: { path: "effect.txt", content: "v2\n" } } as const;
+            const check2 = { type: "toolCall", id: "outcome-c2", name: "check", arguments: {} } as const;
+            if (scenario === "outcome-clean") return results.length === 0 ? write1 : results.length === 1 ? check1 : undefined;
+            return results.length === 0 ? write1 : results.length === 1 ? check1 : results.length === 2 ? write2
+              : results.length === 3 ? check2 : undefined;
+          })();
           const firstHandoff = handoff && hit === 1;
           // OMP can skip the unfinished-todo reminder while the side shell
           // is running. Drive the post-write turn with an explicit completion.
           const finishHandoff = fixtureAlias && handoff && results.at(-1)?.toolCallId === CALL_ID;
-          const tool = { type: "toolCall", id: firstHandoff ? "call_contract_todo" : finishHandoff ? "call_contract_done"
+          const tool = outcomeCall ?? { type: "toolCall", id: firstHandoff ? "call_contract_todo" : finishHandoff ? "call_contract_done"
             : repeated ? `check-${results.length}` : CALL_ID,
             ...(scenario === "handoff-routed" ? { thoughtSignature: "opaque", rawBlock: "fixture-wire", customWireName: "fixture-custom" } : {}),
             name: firstHandoff || finishHandoff ? "todo" : handoff ? "write" : scenario === "herdr" ? "ask"
@@ -81,7 +96,7 @@ export function contract(dir: string, scenario = "continuity", allowed = [A, B],
               : scenario === "herdr" ? { html: '<form><p>Continue the contract?</p><label><input type="checkbox" name="confirm" checked> Continue</label></form>' } : {} } as const;
           const empty = message(model, { content: [] });
           void (async () => {
-            if (hit) await beforeSendA?.(hit);
+            if (send) await beforeSendA?.(send);
             if (handoff && provider === B) {
               await options?.onPayload?.({ fixture: true }, model, options.signal);
               trace({ event: "physical-dispatch", provider });
@@ -114,6 +129,11 @@ export function contract(dir: string, scenario = "continuity", allowed = [A, B],
             } else if (scenario === "truncated" && hit === 1) {
               stream.push({ type: "done", reason: "length", message: message(model, { stopReason: "length",
                 content: [{ type: "text", text: "partial file" }] }) });
+            } else if (outcomeCall) {
+              const partial = message(model, { content: [outcomeCall] });
+              stream.push({ type: "toolcall_start", contentIndex: 0, partial });
+              stream.push({ type: "toolcall_end", contentIndex: 0, toolCall: outcomeCall, partial });
+              stream.push({ type: "done", reason: "toolUse", message: message(model, { stopReason: "toolUse", content: [outcomeCall] }) });
             } else if ((repeated && results.length < (scenario === "persistent-check" ? 3 : 2)) ||
                        (handoff && provider === A && hit <= 2) || finishHandoff ||
                        (provider === A && hit === 1 && withTool && results.length === 0)) {
@@ -138,6 +158,12 @@ export function contract(dir: string, scenario = "continuity", allowed = [A, B],
       loadMode: "essential", approval: "read",
       async execute(id) {
         trace({ event: "effect", id });
+        if (scenario === "outcome-repair" || outcomeCross) {
+          outcomeChecks++;
+          if (outcomeChecks === 1) throw new Error("AssertionError: expected 2 got 1");
+          return { content: [{ type: "text", text: "All checks passed" }], details: {} };
+        }
+        if (scenario === "outcome-clean") return { content: [{ type: "text", text: "All checks passed" }], details: {} };
         if (scenario === "environment-check") throw new Error("spawn vitest ENOENT");
         if (failedCheck) throw new Error("Expected the second distinct number, got a duplicate.");
         if (scenario === "revoked") appendFileSync(join(dir, "revoked"), "");

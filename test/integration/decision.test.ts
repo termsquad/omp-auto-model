@@ -38,12 +38,13 @@ test("a short change of target keeps intent but starts with clean progress; new 
   expect(failed.stage).toBe("recover");
   context.messages.push({ role: "user", content: "Haz lo mismo para los demás endpoints.", timestamp: 4 });
   const next = deriveCall(context, failed.task);
-  expect(next).toMatchObject({ stage: "intake", kind: "test", floor: 2, inherited: true, task: { timestamp: 1, risks: ["state isolation"] } });
+  expect(next).toMatchObject({ stage: "intake", kind: "test", floor: 2, inherited: true, retargeted: true, task: { timestamp: 1, risks: ["state isolation"] } });
   expect(next.failure).toBeUndefined();
   context.messages.push(result("check", 5, true), { role: "user", content: "Continue", timestamp: 6 });
   expect(deriveCall(context)).toMatchObject({ stage: "recover", failure: "verification" });
+  expect(deriveCall(context).retargeted).toBeUndefined();
   context.messages.push({ role: "user", content: "Now do the same for invoices.", timestamp: 7 });
-  expect(deriveCall(context)).toMatchObject({ stage: "intake", kind: "test", task: { timestamp: 1 } });
+  expect(deriveCall(context)).toMatchObject({ stage: "intake", kind: "test", retargeted: true, task: { timestamp: 1 } });
   context.messages.push({ role: "user", content: "Do the same for alerts, but only fix a typo.", timestamp: 8 });
   expect(deriveCall(context)).toMatchObject({ floor: 1, kind: "edit", inherited: false, task: { timestamp: 8 } });
   context.messages.push({ role: "user", content: "Aplica lo mismo a las credenciales.", timestamp: 9 });

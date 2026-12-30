@@ -8,6 +8,14 @@ export interface QuotaWindow {
   resetsAt?: number;
   durationMs?: number;
   exhausted: boolean;
+  unit?: UsageAmount["unit"];
+  resetKind?: "incremental" | "unspecified";
+  used?: number;
+  limit?: number;
+  /** Resolved window identity from the report, kept in memory for aggregation. */
+  windowId?: string | number;
+  /** Reading is ambiguous (contradictory or simultaneous disagreement); keep admission, no delta. */
+  conflicting?: boolean;
 }
 export interface QuotaDecision {
   mode: "confirmed" | "stale" | "unknown" | "exhausted";
@@ -22,7 +30,7 @@ export interface QuotaDecision {
 const fraction = (value: number | undefined): value is number =>
   typeof value === "number" && Number.isFinite(value) && value >= 0 && value <= 1;
 
-function remainingOf(amount: UsageAmount): number | undefined {
+function amountOf(amount: UsageAmount): { remaining?: number; used?: number; limit?: number } | undefined {
   const { remainingFraction, usedFraction, limit, remaining, used } = amount;
   if ((remainingFraction !== undefined && !fraction(remainingFraction)) || (usedFraction !== undefined && !fraction(usedFraction))) return;
   if (limit !== undefined && (!Number.isFinite(limit) || limit <= 0)) return;
@@ -36,7 +44,8 @@ function remainingOf(amount: UsageAmount): number | undefined {
     if (value !== undefined && Math.abs(value - candidate) > 0.02) return;
     value = value === undefined ? candidate : Math.min(value, candidate);
   }
-  return value;
+  return { ...(value !== undefined ? { remaining: value } : {}),
+    ...(used !== undefined ? { used } : {}), ...(limit !== undefined ? { limit } : {}) };
 }
 
 export function normalizeQuota(reports: readonly UsageReport[], now: number): QuotaWindow[] {
@@ -50,27 +59,81 @@ export function normalizeQuota(reports: readonly UsageReport[], now: number): Qu
       const { resetsAt, durationMs } = limit.window ?? {};
       const validWindow = (durationMs === undefined || (Number.isFinite(durationMs) && durationMs > 0)) &&
         (resetsAt === undefined || (Number.isFinite(resetsAt) && resetsAt >= 0));
-      const measured = limit.status === "exhausted" ? 0 : limit.amount && remainingOf(limit.amount);
+      const amountReading = limit.amount ? amountOf(limit.amount) : undefined;
+      const exhaustedStatus = limit.status === "exhausted";
+      // A provider can report exhausted while still exposing positive
+      // counters. Keep the conservative zero balance, but suppress the
+      // contradictory counters and mark the reading ambiguous.
+      const contradictoryExhausted = exhaustedStatus && amountReading?.remaining !== undefined &&
+        amountReading.remaining > 0;
+      const measured = exhaustedStatus ? { ...(amountReading ?? {}), remaining: 0 } : amountReading;
       // Keep unverifiable windows in scope. An undated sample cannot
       // supersede a dated exhaustion or be superseded by a positive balance.
-      const remaining = dated && validWindow && (limit.status !== "unknown" || measured === 0) ? measured : undefined;
+      const reading = dated && validWindow && (limit.status !== "unknown" || measured?.remaining === 0) ? measured : undefined;
+      const remaining = reading?.remaining;
+      const resetKind: QuotaWindow["resetKind"] = typeof limit.window?.resetLabel === "string" && limit.window.resetLabel.trim().length > 0
+        ? "incremental" : "unspecified";
+      const rawWindowId = scope.windowId ?? limit.window?.id ?? durationMs ?? limit.id;
+      const windowId = rawWindowId;
+      // Preserve the original type in the key and in the returned window so a
+      // numeric duration cannot collide with an explicit string window id.
       const key = JSON.stringify([scope.provider, scope.orgId, scope.projectId,
-        scope.accountId, scope.modelId, scope.tier, scope.sharedGroup,
-        scope.windowId ?? limit.window?.id ?? durationMs ?? limit.id, limit.amount?.unit, dated]);
+        scope.accountId, scope.modelId, scope.tier, scope.sharedGroup, rawWindowId, limit.amount?.unit, dated]);
       const readings = remaining === undefined ? unknown : groups;
       const previous = readings.get(key);
       const fetchedAt = dated ? report.fetchedAt : now;
-      if (previous && (previous.fetchedAt > fetchedAt || (previous.fetchedAt === fetchedAt &&
-          (remaining === undefined || previous.remaining! <= remaining)))) continue;
-      readings.set(key, { scope, fetchedAt, remaining, exhausted: remaining === 0,
-        resetsAt: validWindow ? resetsAt : undefined, durationMs: validWindow ? durationMs : undefined });
+      const resetsAtValue = validWindow ? resetsAt : undefined;
+      const durationValue = validWindow ? durationMs : undefined;
+      const incoming = {
+        scope, fetchedAt, remaining, exhausted: remaining === 0,
+        resetsAt: resetsAtValue, durationMs: durationValue,
+        ...(typeof limit.amount?.unit === "string" ? { unit: limit.amount.unit } : {}),
+        resetKind: previous && previous.fetchedAt === fetchedAt && previous.resetKind === "incremental" ? "incremental" : resetKind,
+        ...(!contradictoryExhausted && reading?.used !== undefined ? { used: reading.used } : {}),
+        ...(!contradictoryExhausted && reading?.limit !== undefined ? { limit: reading.limit } : {}),
+        windowId,
+        ...(contradictoryExhausted ? { conflicting: true } : {}),
+      };
+      if (previous && previous.fetchedAt > fetchedAt) continue;
+      if (previous && previous.fetchedAt === fetchedAt) {
+        const conflict = previous.conflicting === true || incoming.conflicting === true ||
+          previous.exhausted !== incoming.exhausted || previous.resetKind !== resetKind ||
+          previous.remaining !== remaining || previous.used !== incoming.used || previous.limit !== incoming.limit ||
+          previous.resetsAt !== incoming.resetsAt || previous.durationMs !== incoming.durationMs;
+        if (conflict) {
+          // Keep the more conservative balance, but mark the simultaneous
+          // readings ambiguous so historical deltas cannot use them.
+          const keepPrevious = remaining === undefined || (previous.remaining !== undefined && previous.remaining <= remaining);
+          const kept = keepPrevious ? previous : incoming;
+          readings.set(key, {
+            ...kept, conflicting: true,
+            resetKind: previous.resetKind === "incremental" || resetKind === "incremental" ? "incremental" : kept.resetKind,
+            used: undefined, limit: undefined,
+          });
+          continue;
+        }
+        if (resetKind === "incremental" && previous.resetKind !== "incremental") {
+          readings.set(key, { ...previous, resetKind: "incremental" });
+        }
+        continue;
+      }
+      readings.set(key, incoming);
     }
   }
   // Only a newer valid measurement of this same window can clear uncertainty.
   // Never replace a measured zero with a reading that would allow soft mode.
   for (const [key, missing] of unknown) {
     const known = groups.get(key);
-    if (!known || (!known.exhausted && missing.fetchedAt >= known.fetchedAt)) groups.set(key, missing);
+    if (!known) {
+      groups.set(key, missing);
+      continue;
+    }
+    if (missing.fetchedAt < known.fetchedAt) continue;
+    if (known.exhausted) {
+      if (missing.fetchedAt === known.fetchedAt) groups.set(key, { ...known, conflicting: true });
+      continue;
+    }
+    groups.set(key, missing.fetchedAt === known.fetchedAt ? { ...missing, conflicting: true } : missing);
   }
   return [...groups.values()];
 }
@@ -101,7 +164,8 @@ export function quotaFor(windows: readonly QuotaWindow[], route: { provider: str
     const remaining = record.remaining;
     if (remaining === 0) return { mode: "exhausted", score: 0, admitted: false, remaining, resetsAt: record.resetsAt };
     const duration = record.durationMs ?? (record.resetsAt === undefined ? undefined : 30 * DAY);
-    const fractionToReset = duration && record.resetsAt !== undefined ? Math.max(0.05, Math.min(1, (record.resetsAt - now) / duration)) : 1;
+    const fractionToReset = duration && record.resetsAt !== undefined
+      ? Math.max(0.05, Math.min(1, (record.resetsAt - now) / duration)) : 1;
     const pace = Math.max(0, (remaining - threshold) / (1 - threshold)) / fractionToReset;
     const admitted = !strict || remaining > threshold;
     const decision: QuotaDecision = { mode: "confirmed", score: pace / (1 + pace), admitted, remaining, resetsAt: record.resetsAt };

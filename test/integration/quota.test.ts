@@ -1,11 +1,12 @@
 import { expect, test } from "bun:test";
 import { mkdtempSync, rmSync } from "node:fs";
 import { join } from "node:path";
-import type { UsageReport } from "@oh-my-pi/pi-ai/usage";
+import type { UsageLimit, UsageReport } from "@oh-my-pi/pi-ai/usage";
 import { cfgOffline } from "@oh-my-pi/pi-coding-agent/config/auxiliary-model-policy";
 import { policySchema } from "../../src/core/policy";
 import { normalizeQuota, quotaFor } from "../../src/core/quota";
-import { modelOrigin } from "../../src/host/catalog";
+import { chatCandidate, modelOrigin } from "../../src/host/catalog";
+import { QuotaCache } from "../../src/host/quota";
 import { UsageLedger } from "../../src/runtime/ledger";
 import { PolicyStore } from "../../src/runtime/policy-store";
 import { A, B, CALL_ID } from "../fixtures/omp-contract";
@@ -244,6 +245,155 @@ test("recovery shares the hard cap, but ordinary calls and judgments cannot spen
         originHash: "a".repeat(64), budget: { period: "day", maxUsd: 1, maxRequests, reserveRecoveryRequests: 3 } } } })).toThrow();
     }
   } finally { peer.close(); ledger.close(); rmSync(directory, { recursive: true, force: true }); }
+});
+
+test("quota windows preserve units, reset kind and coherent used/limit while keeping live duration fallback", () => {
+  const now = Date.UTC(2026, 0, 5);
+  const report: UsageReport = { provider: A, fetchedAt: now, limits: [{
+    id: "five", label: "Five hours", scope: { provider: A }, window: { id: "five", label: "Five hours",
+      durationMs: 5 * 3_600_000, resetsAt: now + 2 * 3_600_000, resetLabel: "tick" },
+    amount: { unit: "percent", remainingFraction: .6, used: 40, limit: 100 },
+  }, {
+    id: "week", label: "Week", scope: { provider: A }, window: { id: "week", label: "Week",
+      durationMs: 7 * 86_400_000, resetsAt: now + 2 * 86_400_000 },
+    amount: { unit: "requests", remainingFraction: .8, usedFraction: .2 },
+  }] };
+  const windows = normalizeQuota([report], now);
+  expect(windows).toHaveLength(2);
+  const five = windows.find(window => window.durationMs === 5 * 3_600_000)!;
+  expect(five).toMatchObject({ unit: "percent", resetKind: "incremental", used: 40, limit: 100, remaining: .6, windowId: "five" });
+  const week = windows.find(window => window.durationMs === 7 * 86_400_000)!;
+  expect(week).toMatchObject({ unit: "requests", resetKind: "unspecified", remaining: .8 });
+  expect(week.used).toBeUndefined();
+  const route = { provider: A, modelId: "shared" };
+  const noDuration = quotaFor([{ scope: { provider: A }, fetchedAt: now, remaining: .5,
+    resetsAt: now + 10 * 86_400_000, exhausted: false }], route, now, { reservePct: 0, reserveMode: "soft" });
+  expect(noDuration.score).toBeCloseTo(.6, 6);
+  const incremental = quotaFor([{ scope: { provider: A }, fetchedAt: now, remaining: .5,
+    resetsAt: now + 10 * 86_400_000, durationMs: 30 * 86_400_000, resetKind: "incremental", exhausted: false }],
+  route, now, { reservePct: 0, reserveMode: "soft" });
+  expect(incremental.admitted).toBe(true);
+
+  const collision = normalizeQuota([{ provider: A, fetchedAt: now, limits: [{
+    id: "explicit", label: "Explicit", scope: { provider: A, windowId: "3600000" },
+    window: { id: "3600000", label: "Explicit", durationMs: 3_600_000, resetsAt: now + 3_600_000 },
+    amount: { unit: "percent", remainingFraction: .8 },
+  }, {
+    id: "duration", label: "Duration", scope: { provider: A },
+    window: { label: "Duration", durationMs: 3_600_000, resetsAt: now + 3_600_000 } as unknown as UsageLimit["window"],
+    amount: { unit: "percent", remainingFraction: .2 },
+  }] }], now);
+  expect(collision).toHaveLength(2);
+  expect(collision.map(window => window.remaining).sort()).toEqual([.2, .8]);
+  expect(collision.find(window => window.remaining === .8)!.windowId).toBe("3600000");
+  expect(collision.find(window => window.remaining === .2)!.windowId).toBe(3_600_000);
+
+  const conflict = normalizeQuota([{ provider: A, fetchedAt: now, limits: [{
+    id: "a", label: "A", scope: { provider: A, windowId: "same" },
+    window: { id: "same", label: "Same", durationMs: 3_600_000, resetsAt: now + 3_600_000 },
+    amount: { unit: "percent", remainingFraction: .8, used: 20, limit: 100 },
+  }, {
+    id: "b", label: "B", scope: { provider: A, windowId: "same" },
+    window: { id: "same", label: "Same", durationMs: 3_600_000, resetsAt: now + 3_600_000 },
+    amount: { unit: "percent", remainingFraction: .4, used: 60, limit: 100 },
+  }] }], now);
+  expect(conflict).toHaveLength(1);
+  expect(conflict[0]).toMatchObject({ remaining: .4, conflicting: true });
+  expect(conflict[0]!.used).toBeUndefined();
+  expect(conflict[0]!.limit).toBeUndefined();
+});
+
+test("quota normalization marks contradictory exhaustion and equal-timestamp ambiguity", () => {
+  const now = Date.UTC(2026, 0, 5);
+  const window = { id: "plan", label: "Plan", durationMs: 3_600_000, resetsAt: now + 3_600_000 };
+  const base: UsageLimit = {
+    id: "plan", label: "Plan", scope: { provider: A }, window,
+    amount: { unit: "percent", remainingFraction: .6, used: 40, limit: 100 },
+    status: "ok",
+  };
+  const contradictory = normalizeQuota([{ provider: A, fetchedAt: now, limits: [{ ...base, status: "exhausted" }] }], now);
+  expect(contradictory).toHaveLength(1);
+  expect(contradictory[0]).toMatchObject({ remaining: 0, exhausted: true, conflicting: true });
+  expect(contradictory[0]!.used).toBeUndefined();
+  expect(contradictory[0]!.limit).toBeUndefined();
+  expect(quotaFor(contradictory, { provider: A, modelId: "shared" }, now,
+    { reservePct: 0, reserveMode: "strict" })).toMatchObject({ mode: "exhausted", admitted: false });
+
+  const consistent = normalizeQuota([{ provider: A, fetchedAt: now, limits: [{ ...base,
+    amount: { unit: "percent", remainingFraction: 0, used: 100, limit: 100 }, status: "exhausted" }] }], now);
+  expect(consistent[0]).toMatchObject({ remaining: 0, exhausted: true, used: 100, limit: 100 });
+  expect(consistent[0]!.conflicting).toBeUndefined();
+
+  const known: UsageReport = { provider: A, fetchedAt: now, limits: [base] };
+  const missing: UsageReport = { provider: A, fetchedAt: now, limits: [{ ...base,
+    amount: { unit: "percent" }, status: "unknown" }] };
+  for (const reports of [[known, missing], [missing, known]]) {
+    const ambiguous = normalizeQuota(reports, now);
+    expect(ambiguous).toHaveLength(1);
+    expect(ambiguous[0]).toMatchObject({ remaining: undefined, conflicting: true });
+  }
+  const zero: UsageReport = { provider: A, fetchedAt: now, limits: [{ ...base,
+    amount: { unit: "percent", remainingFraction: 0 }, status: "ok" }] };
+  for (const reports of [[zero, missing], [missing, zero]]) {
+    expect(normalizeQuota(reports, now)[0]).toMatchObject({ remaining: 0, exhausted: true, conflicting: true });
+  }
+
+  const equalA = normalizeQuota([{ provider: A, fetchedAt: now, limits: [
+    { ...base, id: "a", label: "A", scope: { provider: A, windowId: "same" }, window: { ...window, id: "same" },
+      amount: { unit: "percent", remainingFraction: .8, used: 20, limit: 100 } },
+    { ...base, id: "b", label: "B", scope: { provider: A, windowId: "same" }, window: { ...window, id: "same" },
+      amount: { unit: "percent", remainingFraction: .8, used: 20, limit: 100 }, status: "exhausted" },
+  ] }], now);
+  expect(equalA).toHaveLength(1);
+  expect(equalA[0]).toMatchObject({ remaining: 0, exhausted: true, conflicting: true });
+  expect(equalA[0]!.used).toBeUndefined();
+  expect(equalA[0]!.limit).toBeUndefined();
+});
+
+test("quota snapshot callback runs once per updated destination and never for cached or offline reads", async () => {
+  await sdk("plain", {
+    async afterPrompt(session) {
+      const auth = session.modelRegistry.authStorage;
+      const model = session.modelRegistry.find(A, "shared")!;
+      const candidate = chatCandidate(model)!;
+      let reports = 0;
+      auth.usage.providerFor = () => ({}) as NonNullable<ReturnType<typeof auth.usage.providerFor>>;
+      auth.usage.reports = async () => {
+        reports++;
+        const now = Date.now();
+        return [{ provider: A, fetchedAt: now, limits: [{ id: "plan", label: "Plan",
+          scope: { provider: A, shared: true }, window: { id: "plan", label: "Plan",
+            durationMs: 3_600_000, resetsAt: now + 3_600_000 },
+          amount: { unit: "percent", remainingFraction: .7 } }] }];
+      };
+      const cache = new QuotaCache();
+      const snapshots: number[] = [];
+      const first = await cache.update(session, [candidate, { ...candidate }], {
+        stillAllowed: () => true, onSnapshot: (_candidate, windows) => { snapshots.push(windows.length); },
+      });
+      expect(first.updated).toBe(1);
+      expect(reports).toBe(1);
+      expect(snapshots).toEqual([1]);
+      const second = await cache.update(session, [candidate], { stillAllowed: () => true,
+        onSnapshot: () => { snapshots.push(99); } });
+      expect(second.updated).toBe(0);
+      expect(snapshots).toEqual([1]);
+      const throwing = new QuotaCache();
+      const refreshed = await throwing.update(session, [candidate], { refresh: true, stillAllowed: () => true,
+        onSnapshot: () => { throw new Error("observer failure"); } });
+      expect(refreshed.updated).toBe(1);
+      const reserve = policySchema.parse({ version: 1, providers: { [A]: {
+        enabled: true, originHash: candidate.coverage.originHash, billing: "subscription", coverage: "included",
+      } } }).providers[A]!;
+      expect(throwing.rank(session, candidate, reserve, Date.now()).admitted).toBe(true);
+      cfgOffline.override(session.settings, true);
+      const offline = await cache.update(session, [candidate], { refresh: true, stillAllowed: () => true,
+        onSnapshot: () => { snapshots.push(100); } });
+      expect(offline.updated).toBe(0);
+      expect(snapshots).toEqual([1]);
+      cfgOffline.override(session.settings, false);
+    },
+  });
 });
 
 test("reserve categories, stable settlement, and uncertain amounts survive reopening the ledger", () => {
